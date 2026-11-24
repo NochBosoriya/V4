@@ -47,6 +47,21 @@ SKIP_DISTS = {"pyinstaller", "pyinstaller-hooks-contrib", "altgraph", "pefile",
               # NVIDIA's cuBLAS (553 MB) for Whisper on the GPU: only NVIDIA PCs
               # need it, and the Full Dub checklist installs it there in one click
               "nvidia-cublas-cu12"}
+# another project's packages, installed into the same Python on 2026-11-22 (a
+# FastAPI / Celery / Redis backend with Google's Gemini library and pytest):
+# RecapStudio imports none of them and nothing it ships needs them. Its
+# opencv-python-headless 5.1 had replaced RecapStudio's OpenCV 4.10 (the face
+# detector is gone in 5.x); it was removed and 4.10 put back on 2026-11-24.
+SKIP_DISTS |= {"amqp", "annotated-doc", "apscheduler", "billiard", "celery",
+               "click-didyoumean", "click-plugins", "click-repl", "fastapi",
+               "ffmpeg-python", "google-ai-generativelanguage", "google-api-core",
+               "google-api-python-client", "google-auth", "google-auth-httplib2",
+               "google-generativeai", "googleapis-common-protos", "grpcio",
+               "grpcio-status", "httplib2", "iniconfig", "kombu", "opentelemetry-api",
+               "pluggy", "proto-plus", "pyasn1", "pyasn1-modules", "pydantic-settings",
+               "pyparsing", "pytest", "python-dotenv", "python-multipart", "redis",
+               "sqlalchemy", "starlette", "tzlocal", "uritemplate", "uvicorn", "vine",
+               "opencv-python-headless"}
 # Microsoft's C++ runtime: torch, ctranslate2, onnxruntime and OpenCV use it
 # without shipping it, and a freshly installed Windows may not have it
 CPP_RUNTIME = ["msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
@@ -377,6 +392,10 @@ def check_python(py: Path) -> None:
     probe = ("import sys, PySide6.QtWidgets, numpy, ctranslate2, faster_whisper, onnxruntime, "
              "cv2, edge_tts, yt_dlp, pypinyin, jieba, app.core.paths as p; "
              "assert sys.prefix.lower().startswith(%r), sys.prefix; "
+             # OpenCV with its face detector (thumbnail frames, smart crop): an
+             # OpenCV 5 installed by another project once replaced it unseen
+             "assert hasattr(cv2, 'CascadeClassifier'), 'OpenCV without its face detector: ' "
+             "+ cv2.__version__; "
              "print('  Python', sys.version.split()[0], '| app root', p.app_root())" % str(py).lower())
     subprocess.run([exe, "-c", probe], cwd=OUT, env=env, check=True)
     # PyTorch only serves Demucs / speechbrain / voice cloning. Smart App Control

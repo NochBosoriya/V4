@@ -268,6 +268,31 @@ class ExportTab(QWidget):
         tgrid.addLayout(speed_row, 3, 1, 1, 3)
         root.addWidget(tog_box)
 
+        # ---------------- the recap, added before the export / the split ----
+        recap_box = QGroupBox(tr("export.recap", "Add the recap"), self)
+        rgrid = QGridLayout(recap_box)
+        rgrid.addWidget(QLabel(tr("export.recap.add", "Add:"), recap_box), 0, 0)
+        self.recap_mode = QComboBox(recap_box)
+        for key, label in (("", "No recap"),
+                           ("voice", "Recap voice over the video (same length)"),
+                           ("video", "Recap video before the video")):
+            self.recap_mode.addItem(tr(f"export.recap.mode.{key or 'none'}", label), key)
+        rgrid.addWidget(self.recap_mode, 0, 1, 1, 2)
+        self.recap_edit = QLineEdit(recap_box)
+        self.recap_edit.setPlaceholderText(tr(
+            "export.recap.ph", "The recap's narration (.wav, .mp3…) or video (.mp4…)"))
+        rgrid.addWidget(self.recap_edit, 1, 0, 1, 2)
+        self.recap_btn = QPushButton(tr("export.browse", "Browse..."), recap_box)
+        self.recap_btn.clicked.connect(self._pick_recap)
+        rgrid.addWidget(self.recap_btn, 1, 2)
+        self.recap_info = QLabel("", recap_box)
+        self.recap_info.setWordWrap(True)
+        self.recap_info.setStyleSheet("color: #8b949e;")
+        rgrid.addWidget(self.recap_info, 2, 0, 1, 3)
+        rgrid.setColumnStretch(1, 1)            # the combo / file line take the room
+        self.recap_mode.currentIndexChanged.connect(self._recap_mode_changed)
+        root.addWidget(recap_box)
+
         # ---------------- split into episodes ----------------
         split_box = QGroupBox(tr("export.split", "Split into episodes"), self)
         sgrid = QGridLayout(split_box)
@@ -327,8 +352,10 @@ class ExportTab(QWidget):
         self._info_timer.timeout.connect(self._update_info)
         for sig in (self.src_edit.textChanged, self.rb_current.toggled,
                     self.speed_spin.valueChanged, self.split_len.timeChanged,
-                    self.chk_split.toggled):
+                    self.chk_split.toggled, self.recap_edit.textChanged,
+                    self.recap_mode.currentIndexChanged):
             sig.connect(lambda *_: self._info_timer.start())
+        self._recap_mode_changed()
 
         # ---------------- queue ----------------
         q_box = QGroupBox(tr("export.queue", "Render queue"), self)
@@ -436,11 +463,148 @@ class ExportTab(QWidget):
     def _split_seconds(self) -> int:
         return QTime(0, 0, 0).secsTo(self.split_len.time())
 
+    # ------------------------------------------------------------------
+    # the recap
+    # ------------------------------------------------------------------
+    def _recap_kind(self) -> str:
+        return str(self.recap_mode.currentData() or "")
+
+    def _recap_file(self) -> str:
+        return self.recap_edit.text().strip() if self._recap_kind() else ""
+
+    def _recap_mode_changed(self, *_a) -> None:
+        on = bool(self._recap_kind())
+        self.recap_edit.setEnabled(on)
+        self.recap_btn.setEnabled(on)
+        if on and not self.recap_edit.text().strip():
+            found = self._find_recap(self._source_path(), self._recap_kind())
+            if found:
+                self.recap_edit.setText(found)
+        self._info_timer.start()
+
+    @staticmethod
+    def _find_recap(src: str, kind: str) -> str:
+        """The Recap tab's output for this video in its folder, if there is
+        one: "<name>.recap….narration.wav" (voice) / "<name>.recap….mp4" (video)."""
+        if not src or not os.path.isfile(src):
+            return ""
+        folder, stem = os.path.dirname(src), os.path.splitext(os.path.basename(src))[0]
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            return ""
+        for n in names:
+            low = n.lower()
+            if not low.startswith(stem.lower() + ".recap"):
+                continue
+            if kind == "voice" and low.endswith((".narration.wav", ".narration.mp3")):
+                return os.path.join(folder, n)
+            if kind == "video" and low.endswith((".mp4", ".mkv", ".mov")):
+                return os.path.join(folder, n)
+        return ""
+
+    def _pick_recap(self) -> None:
+        if self._recap_kind() == "voice":
+            filt = "Audio (*.wav *.mp3 *.m4a *.aac *.flac *.ogg *.opus);;" \
+                   "Video (*.mp4 *.mkv *.mov *.webm);;All files (*.*)"
+        else:
+            filt = "Video (*.mp4 *.mkv *.mov *.avi *.webm *.ts);;All files (*.*)"
+        start = os.path.dirname(self._source_path() or "")
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("export.recap.pick", "Pick the recap"), start, filt)
+        if path:
+            self.recap_edit.setText(path)
+
+    def _recap_length(self) -> float:
+        rec = self._recap_file()
+        return self._source_length(rec) if rec and os.path.isfile(rec) else 0.0
+
+    def _update_recap_info(self, src: str, length: float, intro: float) -> None:
+        kind, rec = self._recap_kind(), self._recap_file()
+        if not kind:
+            self.recap_info.setText("")
+        elif not rec:
+            self.recap_info.setText(tr("export.recap.none", "Pick the recap file."))
+        elif not os.path.isfile(rec):
+            self.recap_info.setText(tr("export.recap.missing", "This file does not exist."))
+        elif kind == "voice":
+            self.recap_info.setText(tr(
+                "export.recap.voice_info",
+                "The narration ({rec}) plays over the video from the story's start; the "
+                "video's own sound is lowered while it speaks. The video stays {len} long "
+                "(a longer narration is cut at the end).")
+                .replace("{rec}", _clock(self._recap_length()))
+                .replace("{len}", _clock(length) if length > 0 else "?"))
+        else:
+            self.recap_info.setText(tr(
+                "export.recap.video_info",
+                "The recap video ({rec}) comes first, then the video: {total} in all; the "
+                "episodes are cut from that.")
+                .replace("{rec}", _clock(self._recap_length()))
+                .replace("{total}", _clock(self._recap_length() + max(0.0, length - intro))
+                         if length > 0 else "?"))
+
+    def _recap_step(self, src: str, preset, srt_path, dub):
+        """The queue step that adds the recap, and what the export then reads:
+        {"kw": the step's job kwargs, "video", "srt", "dub", "length", "kind"};
+        None = no recap; False = the recap file is missing (the user was told)."""
+        kind = self._recap_kind()
+        if not kind:
+            return None
+        rec = self._recap_file()
+        if not rec or not os.path.isfile(rec):
+            QMessageBox.warning(self, tr("export.error", "Export error"), tr(
+                "export.recap.missing_q", "“Add the recap” is on, but the recap file was not "
+                                          "found. Pick it, or choose “No recap”."))
+            return False
+        from app.core.paths import app_data_dir
+        folder = app_data_dir() / "export_recap"
+        folder.mkdir(parents=True, exist_ok=True)
+        self._tidy_recap_files(folder)
+        tag = uuid.uuid4().hex[:10]
+        out = str(folder / f"recap_{tag}.mp4")
+        _poster, intro = self._source_poster(src)
+        srt_out = ""
+        if kind == "video" and srt_path:
+            srt_out = str(folder / f"recap_{tag}{os.path.splitext(srt_path)[1].lower()}")
+        kw = {"op": "recap", "video": src, "out_path": out, "mode": kind, "recap": rec,
+              "intro": round(intro, 4), "dub_audio": dub, "srt_path": srt_path,
+              "srt_out": srt_out, "vcodec": preset.vcodec or "libx264"}
+        length = self._source_length(src)
+        if kind == "video":
+            length = self._source_length(rec) + max(0.0, length - intro)
+        return {"kw": kw, "video": out, "kind": kind, "length": length,
+                "srt": (srt_out or None) if kind == "video" else srt_path, "dub": None}
+
+    def _tidy_recap_files(self, folder) -> None:
+        """Recap files no job still needs (they are a whole video each)."""
+        try:
+            q = self._ensure_queue()
+            needed = {os.path.normcase(os.path.abspath(str((j.kwargs or {}).get(k) or "")))
+                      for j in getattr(q, "jobs", []) or [] if getattr(j, "status", "") != "done"
+                      for k in ("video", "out_path", "srt_path", "srt_out")}
+            for f in folder.iterdir():
+                if os.path.normcase(os.path.abspath(str(f))) not in needed:
+                    f.unlink(missing_ok=True)
+        except Exception:
+            log.debug("could not tidy the recap files", exc_info=True)
+
+    def _recap_job(self, src: str, recap: dict):
+        from app.engines.media_exporter import RenderJob
+        what = (tr("export.recap.job_voice", "recap voice") if recap["kind"] == "voice"
+                else tr("export.recap.job_video", "recap video first"))
+        return RenderJob(id=uuid.uuid4().hex[:12],
+                         label=f"{os.path.basename(src)} + {what}", kwargs=recap["kw"])
+
     def _update_info(self) -> None:
         """'32:47 becomes 26:14' beside the speed; how the video splits."""
         from app.engines.media_exporter import plan_parts
         src = self._source_path()
         length = self._source_length(src) if src and os.path.isfile(src) else 0.0
+        if src and os.path.isfile(src):
+            self._update_recap_info(src, length, self._source_poster(src)[1])
+        else:
+            self._update_recap_info(src, 0.0, 0.0)
         speed = float(self.speed_spin.value())
         if length > 0 and abs(speed - 1.0) > 1e-3:
             self.speed_info.setText(tr("export.speed.length", "{old} becomes {new}")
@@ -472,6 +636,8 @@ class ExportTab(QWidget):
             text = tr("export.split.no_length", "Could not read the length of this video.")
         else:
             part = self._split_seconds()
+            if self._recap_kind() == "video" and self._recap_length() > 0:
+                length, intro = self._recap_length() + max(0.0, length - intro), 0.0
             n, left = plan_parts(max(0.0, length - intro), part, speed)
             if n == 0 or (n == 1 and left == 0):
                 text = tr("export.split.short", "The video ({total}) is not longer than one "
@@ -858,7 +1024,7 @@ class ExportTab(QWidget):
         hit = box.clickedButton()
         return "join" if hit is b_join else "new" if hit is b_new else ""
 
-    def _add_split_jobs(self, src: str, preset, srt_path, dub) -> None:
+    def _add_split_jobs(self, src: str, preset, srt_path, dub, recap=None) -> None:
         """One queue job per episode: <name>_ep1, _ep2 … in a folder asked
         now, each the same length of finished video (after the speed); the
         time left over goes where the user says. With "Keep the original
@@ -869,14 +1035,17 @@ class ExportTab(QWidget):
         title = tr("export.split", "Split into episodes")
         speed = float(self.speed_spin.value())
         part = self._split_seconds()
-        length = self._source_length(src)
+        length = recap["length"] if recap else self._source_length(src)
         if length <= 0:
             QMessageBox.warning(self, title, tr("export.split.no_length",
                                                 "Could not read the length of this video."))
             return
         poster, intro = self._source_poster(src)
         keep = self.chk_keep_poster.isChecked() and bool(poster)
-        content = max(0.0, length - intro)          # the video after its poster second
+        # where the story starts: after the poster second; the recap video
+        # in front has none (the episodes get the poster in front again)
+        offset = 0.0 if recap and recap["kind"] == "video" else intro
+        content = max(0.0, length - offset)         # the video after its poster second
         n, left = plan_parts(content, part, speed)
         if n == 0 or (n == 1 and left == 0):
             QMessageBox.information(self, title, tr(
@@ -887,7 +1056,7 @@ class ExportTab(QWidget):
         leftover = self._ask_leftover(n, part, left) if left > 0 else "new"
         if not leftover:
             return
-        spans = [(intro + s, ln) for s, ln in part_spans(content, part, speed, leftover)]
+        spans = [(offset + s, ln) for s, ln in part_spans(content, part, speed, leftover)]
         folder = self._ask_out_folder(src)
         if not folder:
             return
@@ -902,9 +1071,12 @@ class ExportTab(QWidget):
                 ) != QMessageBox.StandardButton.Yes:
             return
         overlays = self._overlays_dict()
-        jobs = []
+        jobs = [self._recap_job(src, recap)] if recap else []
+        video = recap["video"] if recap else src
+        if recap:
+            srt_path, dub = recap["srt"], recap["dub"]
         for i, ((s, ln), out) in enumerate(zip(spans, outs)):
-            kw = self._job_kwargs(src, out, preset, srt_path, dub, overlays)
+            kw = self._job_kwargs(video, out, preset, srt_path, dub, overlays)
             if keep:
                 kw["poster"] = poster
                 if intro > 0:
@@ -934,7 +1106,7 @@ class ExportTab(QWidget):
             log.debug("could not remember the episode length", exc_info=True)
         self.queue_status.setText(
             tr("export.split.added", "{n} episodes added to the queue: press Start Queue.")
-            .replace("{n}", str(len(jobs))))
+            .replace("{n}", str(len(jobs) - (1 if recap else 0))))
 
     def _add_to_queue(self) -> None:
         src = self._source_path()
@@ -956,26 +1128,42 @@ class ExportTab(QWidget):
                 "export.no_dub", "Use dubbed audio is enabled but no valid audio file was selected."))
             return
 
+        recap = self._recap_step(src, preset, srt_path, dub)
+        if recap is False:
+            return
         if self.chk_split.isChecked():
-            self._add_split_jobs(src, preset, srt_path, dub)
+            self._add_split_jobs(src, preset, srt_path, dub, recap)
             return
 
         out_path = self._ask_out_path(src, preset.container)
         if not out_path:                        # backed out of the save dialog
             return
 
-        kwargs = self._job_kwargs(src, out_path, preset, srt_path, dub, self._overlays_dict())
+        if recap:
+            kwargs = self._job_kwargs(recap["video"], out_path, preset, recap["srt"],
+                                      recap["dub"], self._overlays_dict())
+            poster, intro = self._source_poster(src)
+            if poster:
+                kwargs["poster"] = poster       # the recap file has no cover of its own
+                if recap["kind"] == "video" and intro > 0:
+                    # the poster second stays the first thing, before the recap
+                    kwargs["intro_image"], kwargs["intro_seconds"] = poster, round(intro, 4)
+        else:
+            kwargs = self._job_kwargs(src, out_path, preset, srt_path, dub, self._overlays_dict())
         from app.engines.media_exporter import RenderJob
         job = RenderJob(id=uuid.uuid4().hex[:12],
                         label=f"{os.path.basename(src)} -> {os.path.basename(out_path)}",
                         kwargs=kwargs)
+        jobs = ([self._recap_job(src, recap)] if recap else []) + [job]
         try:
             q = self._ensure_queue()
-            q.add(job)
+            for j in jobs:
+                q.add(j)
         except Exception as exc:
             QMessageBox.warning(self, tr("export.error", "Export error"), _err_text(exc))
             return
-        self._add_job_row(job)
+        for j in jobs:
+            self._add_job_row(j)
         self.queue_status.setText(tr("export.queue.added", "Job added."))
 
     def _add_job_row(self, job) -> None:

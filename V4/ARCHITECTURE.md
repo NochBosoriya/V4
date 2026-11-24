@@ -638,6 +638,19 @@ cloning engines.
 - `app/core/model_manager.py` file models: FILES {name: (bytes, sha256, urls)}; bytes / sha256 may be
   tuples of every known good version (`file_versions`; CAM++ was re-exported upstream
   2026-11: 28281164 / 28281165 bytes, same output).
+- `media_exporter.add_recap(video, out_path, mode, recap, intro, dub_audio, srt_path, srt_out, vcodec)`
+  (2026-11-24, Export tab "Add the recap"): mode "voice" — the narration over the video from the
+  story's start (after the poster second), the video's own sound lowered while it speaks
+  (sidechaincompress; the voice apad-ed so the sound runs to the end), picture copied, same length;
+  mode "video" — the recap video (fitted in the frame, black bars, the video's fps) then the video
+  without its poster second, subtitles moved later (`delay_subtitles`). A dub track is mixed in /
+  used here, so the export jobs after it get none. Queue op "recap" runs before the jobs that read
+  its file (`<data>/export_recap/recap_<id>.mp4`; files no pending job needs are removed when new
+  jobs are added). Episodes of a recap-video export start at 0 (no poster second in front of the
+  recap; "Keep the poster" puts it back in front of each).
+- Publish tab "Format" (2026-11-24): Original / 16:9 / 9:16 / 1:1 + fill (blur / smart / crop /
+  pad); `publish_tab.shaped_video` renders a converted copy (GPU encoder when found, 8M / 6M)
+  into temp before the upload, skips a video that already has the shape, deletes the copy after.
 - `app/core/publisher.py` — `generate_metadata()`, `YouTube` (OAuth loopback
   + PKCE, resumable upload, default private), `FacebookPage` (resumable).
   When to post (Publish tab, 2026-11-22): Post immediately (YouTube with the

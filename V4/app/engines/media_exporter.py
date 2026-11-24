@@ -1054,6 +1054,160 @@ def shift_subtitles(path: str, start: float, length: float = 0.0) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# The recap added before an export / episode split
+# --------------------------------------------------------------------------- #
+
+RECAP_MODES = ("voice", "video")
+
+
+def delay_subtitles(path: str, by: float, drop_before: float = 0.0) -> str:
+    """A copy of a .srt / .ass / .ssa file with every line `by` seconds later
+    (lines ending before `drop_before`, in the source's time, left out; a
+    line over that edge starts there). Written to the temp folder."""
+    ext = os.path.splitext(path)[1].lower()
+    tag = uuid.uuid4().hex[:8]
+    if ext in (".ass", ".ssa"):
+        out = temp_dir() / f"recap_subs_{tag}{ext}"
+        kept: list[str] = []
+        with open(path, encoding="utf-8-sig", errors="replace") as fh:
+            for line in fh.read().splitlines():
+                if line.startswith("Dialogue:"):
+                    head, rest = line.split(":", 1)
+                    f = rest.split(",", 9)
+                    a = _ass_seconds(f[1]) if len(f) == 10 else None
+                    b = _ass_seconds(f[2]) if len(f) == 10 else None
+                    if a is not None and b is not None:
+                        if b <= drop_before:
+                            continue
+                        f[1] = _ass_time(max(a, drop_before) + by)
+                        f[2] = _ass_time(b + by)
+                        line = head + ":" + ",".join(f)
+                kept.append(line)
+        out.write_text("\n".join(kept) + "\n", encoding="utf-8-sig")
+        return str(out)
+    from app.engines.subtitles import read_srt
+    out = temp_dir() / f"recap_subs_{tag}.srt"
+    blocks: list[str] = []
+    for c in read_srt(path):
+        if c.end <= drop_before:
+            continue
+        blocks.append(f"{len(blocks) + 1}\n{_srt_time(max(c.start, drop_before) + by)} --> "
+                      f"{_srt_time(c.end + by)}\n{c.text}\n")
+    out.write_text("\n".join(blocks), encoding="utf-8")
+    return str(out)
+
+
+def _quality_args(vcodec: str) -> list[str]:
+    """Near-lossless settings for an in-between file (it is encoded again
+    by the export)."""
+    vc = vcodec or "libx264"
+    if "nvenc" in vc:
+        return ["-c:v", vc, "-rc", "vbr", "-cq", "18", "-b:v", "0", "-preset", "p4"]
+    if "qsv" in vc:
+        return ["-c:v", vc, "-global_quality", "18"]
+    if "amf" in vc:
+        return ["-c:v", vc, "-rc", "cqp", "-qp_i", "18", "-qp_p", "19"]
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "17"]
+
+
+def add_recap(video: str, out_path: str, mode: str, recap: str, intro: float = 0.0,
+              dub_audio: str | None = None, srt_path: str | None = None,
+              srt_out: str = "", vcodec: str = "libx264",
+              progress: Callable[[float, str], None] | None = None,
+              cancel: threading.Event | None = None) -> str:
+    """The video with the recap in it, made before it is exported or cut into
+    episodes (Export tab "Add the recap").
+
+    mode "voice": the recap narration (`recap`: an audio file, or a video
+    whose sound is used) over the video from the story's start (after the
+    poster second `intro`); the video's own sound is lowered while the voice
+    speaks; the length stays the video's (a longer narration is cut at the
+    end); the picture is copied unchanged.
+
+    mode "video": the recap video first, then the video without its poster
+    second (the export puts the poster in front again); the recap is fitted
+    into the video's frame (black bars), at its frame rate. `srt_path`: the
+    video's subtitles, moved later by the recap's length into `srt_out`.
+
+    `dub_audio`: the video's sound comes from it (as the export would use it),
+    so the recap is mixed with / put before the dub. Returns out_path."""
+    if mode not in RECAP_MODES:
+        raise AppError(f"Unknown recap mode: {mode}", f"មិនស្គាល់របៀបបន្ថែមសង្ខេប៖ {mode}")
+    for p in (video, recap) + ((dub_audio,) if dub_audio else ()):
+        if not p or not os.path.isfile(p):
+            raise AppError(f"File not found: {p}", f"រកមិនឃើញឯកសារ៖ {p}")
+    if cancel is not None and cancel.is_set():
+        raise CancelledError("Operation cancelled")
+    info = probe(video)
+    rinfo = probe(recap)
+    intro = max(0.0, float(intro or 0.0))
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
+    ff = ffmpeg_path()
+    stereo = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
+    if mode == "voice":
+        if not rinfo.acodec:
+            raise AppError("The recap voice file has no sound.",
+                           "ឯកសារសំឡេងសង្ខេបគ្មានសំឡេងទេ។")
+        total = float(info.duration or 0.0)
+        cmd = [ff, "-y", "-hide_banner", "-i", video]
+        if dub_audio:
+            cmd += ["-i", dub_audio]
+            base = "[1:a:0]"
+        else:
+            base = "[0:a:0]" if info.acodec else ""
+        cmd += ["-i", recap]
+        vi = 2 if dub_audio else 1
+        ms = int(round(intro * 1000))
+        # apad: the voice runs on as silence, else the lowering (and the sound)
+        # stopped where the voice ends
+        parts = [f"[{vi}:a:0]{stereo},adelay={ms}|{ms},apad,asplit=2[vk][vm]"]
+        if base:
+            parts.append(f"{base}{stereo}[b]")
+        else:                                   # a silent video: the voice alone
+            parts.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={total:.3f}[b]")
+        parts += ["[b][vk]sidechaincompress=threshold=0.02:ratio=10:attack=20:release=400[duck]",
+                  "[duck][vm]amix=inputs=2:duration=first:normalize=0[aout]"]
+        cmd += ["-filter_complex", ";".join(parts), "-map", "0:V:0", "-map", "[aout]",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k"]
+        if total > 0:
+            cmd += ["-t", f"{total:.3f}"]
+    else:
+        W, H = _even(info.width or 1920), _even(info.height or 1080)
+        fps = info.fps if 1 <= (info.fps or 0) <= 120 else 30.0
+        rlen = float(rinfo.duration or 0.0)
+        main_len = max(0.0, float(info.duration or 0.0) - intro)
+        total = rlen + main_len
+        seek = ["-ss", f"{intro:.3f}"] if intro > 0 else []
+        cmd = [ff, "-y", "-hide_banner", "-i", recap] + seek + ["-i", video]
+        if dub_audio:
+            cmd += seek + ["-i", dub_audio]
+        parts = [f"[0:V:0]scale={W}:{H}:force_original_aspect_ratio=decrease,"
+                 f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps:.4f},"
+                 f"format=yuv420p[rv]",
+                 f"[1:V:0]scale={W}:{H},setsar=1,fps={fps:.4f},format=yuv420p[mv]"]
+        parts.append(f"[0:a:0]{stereo}[ra]" if rinfo.acodec else
+                     f"anullsrc=r=48000:cl=stereo,atrim=duration={rlen:.3f}[ra]")
+        if dub_audio:
+            parts.append(f"[2:a:0]{stereo},atrim=duration={main_len:.3f}[ma]")
+        elif info.acodec:
+            parts.append(f"[1:a:0]{stereo}[ma]")
+        else:
+            parts.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={main_len:.3f}[ma]")
+        parts.append("[rv][ra][mv][ma]concat=n=2:v=1:a=1[vout][aout]")
+        cmd += ["-filter_complex", ";".join(parts), "-map", "[vout]", "-map", "[aout]"]
+        cmd += _quality_args(vcodec) + ["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"]
+        if srt_path and srt_out:
+            moved = delay_subtitles(srt_path, rlen - intro, drop_before=intro)
+            os.replace(moved, srt_out)
+    cmd += ["-movflags", "+faststart", "-progress", "pipe:1", "-nostats", out_path]
+    _run_ffmpeg(cmd, total, progress, cancel, label="ffmpeg",
+                status_text="Adding the recap")
+    if progress:
+        progress(1.0, "Recap added")
+    return out_path
+
+
+# --------------------------------------------------------------------------- #
 # Render
 # --------------------------------------------------------------------------- #
 
@@ -1428,7 +1582,8 @@ class RenderJob:
 class RenderQueue:
     """Sequential, resumable render queue persisted to render_queue.json.
 
-    Each job's kwargs carry an "op" key ("render" | "cut_segments"); the
+    Each job's kwargs carry an "op" key ("render" | "cut_segments" |
+    "recap": add_recap, made before the jobs that export its result); the
     remaining kwargs are passed to that function.  "preset"/"overlays" values
     may be plain dicts (they are revived into their dataclasses).  State is
     saved after every status change, so a crashed/cancelled run resumes by
@@ -1527,6 +1682,8 @@ class RenderQueue:
                 op, kw = self._revive_kwargs(job.kwargs)
                 if op == "cut_segments":
                     cut_segments(progress=_prog, cancel=cancel, **kw)
+                elif op == "recap":
+                    add_recap(progress=_prog, cancel=cancel, **kw)
                 elif op == "render":
                     render(progress=_prog, cancel=cancel, **kw)
                 else:

@@ -61,14 +61,56 @@ _FB_HELP = (
     "Get Page Access Token). The Page ID is on the Page's About section.")
 
 
-def _upload_fn(cfg, video, meta, yt, fb, thumb, lang, progress=None, cancel=None):
+# the picture shapes a post can have: (key, label, width, height)
+SHAPES = [("", "Original (as the video is)", 0, 0),
+          ("16:9", "16:9 wide — YouTube, Facebook (1920×1080)", 1920, 1080),
+          ("9:16", "9:16 vertical — Shorts, Reels, TikTok (1080×1920)", 1080, 1920),
+          ("1:1", "1:1 square — Facebook, Instagram feed (1080×1080)", 1080, 1080)]
+FITS = [("blur", "Blurred background (whole picture)"),
+        ("smart", "Smart crop — follows faces, shot by shot"),
+        ("crop", "Crop the centre"),
+        ("pad", "Black bars")]
+
+
+def shaped_video(cfg, video: str, shape: str, fit: str, progress=None, cancel=None) -> str:
+    """`video` in the picture shape chosen for the post ("" = as it is): a
+    converted copy in the temp folder, or the video itself when it already
+    has that shape (within 1 %)."""
+    size = next(((w, h) for k, _l, w, h in SHAPES if k == shape and w), None)
+    if not size:
+        return video
+    from app.core.paths import temp_dir
+    from app.engines import media_exporter as me
+    info = me.probe(video)
+    W, H = size
+    if info.width and info.height and abs(info.width / info.height - W / H) <= 0.01 * W / H:
+        return video
+    found = me.detect_encoders(cfg)
+    vcodec = next((e for e in ("h264_nvenc", "h264_qsv", "h264_amf") if e in found), "libx264")
+    # a set bitrate: without one, a GPU encoder falls back to its low default
+    preset = me.ExportPreset(name="publish", container="mp4", vcodec=vcodec,
+                             bitrate="6M" if W == H else "8M",
+                             width=W, height=H, fps=0.0, audio_bitrate="192k",
+                             fit_mode=fit or "blur")
+    out = str(temp_dir() / f"publish_{shape.replace(':', 'x')}_{os.getpid()}_"
+                           f"{abs(hash((video, shape, fit))) % 10 ** 8}.mp4")
+    return me.render(video, out, preset, progress=progress, cancel=cancel)
+
+
+def _upload_fn(cfg, video, meta, yt, fb, thumb, lang, shape="", fit="blur",
+               progress=None, cancel=None):
     links = []
-    n = int(bool(yt)) + int(bool(fb))
+    n = int(bool(yt)) + int(bool(fb)) + (1 if shape else 0)
     k = 0
 
     def sub(f, t):
         if progress:
             progress((k + f) / max(1, n), t)
+
+    original = video
+    if shape:
+        video = shaped_video(cfg, video, shape, fit, progress=sub, cancel=cancel)
+        k += 1
 
     if yt:
         links.append(("YouTube", pub.YouTube(cfg).upload(
@@ -80,6 +122,11 @@ def _upload_fn(cfg, video, meta, yt, fb, thumb, lang, progress=None, cancel=None
         links.append(("Facebook", pub.FacebookPage(cfg).upload(
             video, meta, publish_now=fb["publish_now"], thumbnail=thumb,
             progress=sub, cancel=cancel, scheduled_at=fb.get("at"))))
+    if video != original:
+        try:
+            os.remove(video)                    # the converted copy, once posted
+        except OSError:
+            pass
     return links
 
 
@@ -127,6 +174,32 @@ class PublishTab(QWidget):
         ff = QFormLayout(files)
         self.video_edit = QLineEdit()
         ff.addRow(tr("pub.video", "Video:"), self._file_row(self.video_edit, self._pick_video))
+        frow = QHBoxLayout()
+        self.shape_combo = QComboBox()
+        for key, label, _w, _h in SHAPES:
+            self.shape_combo.addItem(tr(f"pub.shape.{key.replace(':', 'x') or 'original'}", label),
+                                     key)
+        frow.addWidget(self.shape_combo, 1)
+        self.fit_combo = QComboBox()
+        for key, label in FITS:
+            self.fit_combo.addItem(tr(f"export.fit.{key}", label), key)
+        self.fit_combo.setToolTip(tr("pub.fit_tip", "How the picture fills the new shape"))
+        frow.addWidget(self.fit_combo, 1)
+        fw = QWidget()
+        fw.setLayout(frow)
+        frow.setContentsMargins(0, 0, 0, 0)
+        ff.addRow(tr("pub.shape", "Format:"), fw)
+        saved = str(self.ctx.config.get("publish.shape") or "")
+        self.shape_combo.setCurrentIndex(max(0, self.shape_combo.findData(saved)))
+        fsaved = str(self.ctx.config.get("publish.fit") or "blur")
+        self.fit_combo.setCurrentIndex(max(0, self.fit_combo.findData(fsaved)))
+        self.shape_combo.currentIndexChanged.connect(self._on_shape)
+        self.fit_combo.currentIndexChanged.connect(self._on_shape)
+        self.shape_info = QLabel("")
+        self.shape_info.setWordWrap(True)
+        self.shape_info.setStyleSheet("color: #8b949e;")
+        ff.addRow("", self.shape_info)
+        self.video_edit.textChanged.connect(self._on_shape)
         self.thumb_edit = QLineEdit()
         self.thumb_edit.setPlaceholderText(tr("pub.thumb.ph", "Optional .jpg (Overlay → Thumbnail)"))
         self.thumb_edit.textChanged.connect(self._show_thumb)
@@ -245,7 +318,25 @@ class PublishTab(QWidget):
         self.result_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         root.addWidget(self.result_label)
         self._on_when()
+        self._on_shape()
         self._refresh_accounts()
+
+    def _on_shape(self, *_a) -> None:
+        """Remember the format; say what happens to the video."""
+        shape = str(self.shape_combo.currentData() or "")
+        self.fit_combo.setEnabled(bool(shape))
+        try:
+            self.ctx.config.set("publish.shape", shape)
+            self.ctx.config.set("publish.fit", str(self.fit_combo.currentData() or "blur"))
+        except Exception:
+            log.debug("could not remember the format", exc_info=True)
+        if not shape:
+            self.shape_info.setText(tr("pub.shape.as_is", "The video is posted as it is."))
+            return
+        self.shape_info.setText(tr(
+            "pub.shape.convert", "The video is made {shape} before it is posted (your file "
+                                 "is not changed); a video that already has this shape is "
+                                 "posted as it is.").replace("{shape}", shape))
 
     @staticmethod
     def _next_slot() -> QDateTime:
@@ -442,15 +533,20 @@ class PublishTab(QWidget):
             dests.append(f"Facebook Page {self.fb.page()[0]} — " + (
                 tr("pub.when.fb_at", "posted at {time}").format(time=when_txt) if at
                 else tr("pub.when.fb_now", "posted now")))
+        shape = str(self.shape_combo.currentData() or "")
+        fmt = (self.shape_combo.currentText() + " — " + self.fit_combo.currentText()
+               if shape else self.shape_combo.currentText())
         ans = QMessageBox.question(
             self, tr("pub.confirm", "Confirm upload"),
             tr("pub.confirm_q", "Upload this video?") +
-            f"\n\n{os.path.basename(video)} ({size_mb:,.0f} MB)\n“{meta.title}”\n\n"
+            f"\n\n{os.path.basename(video)} ({size_mb:,.0f} MB)\n“{meta.title}”\n"
+            + tr("pub.shape", "Format:") + f" {fmt}\n\n"
             + "\n".join(f"→ {d}" for d in dests))
         if ans != QMessageBox.StandardButton.Yes:
             return
         w = FnWorker(_upload_fn, self.ctx.config, video, meta, yt, fb,
-                     self.thumb_edit.text().strip(), self.lang_combo.currentData())
+                     self.thumb_edit.text().strip(), self.lang_combo.currentData(),
+                     shape, str(self.fit_combo.currentData() or "blur"))
         w.finished_ok.connect(self._uploaded)
         self._start(w)
 
