@@ -68,6 +68,9 @@ DEFAULT_PRICES: dict[str, tuple[float, float]] = {
     # Gemini (the -latest aliases are the app's defaults)
     "gemini-flash-latest": (0.30, 2.50),
     "gemini-flash-lite-latest": (0.10, 0.40),
+    # the routes chosen on 2026-11-25 (free tier: $0; paid-equivalent estimates)
+    "gemini-3.6-flash": (0.30, 2.50),
+    "gemini-3.1-flash-lite": (0.10, 0.40),
     # picture models: a picture is about 1290 output tokens (~US$0.04 on
     # 2.5 Flash Image); approximate
     "gemini-2.5-flash-image": (0.30, 30.00),
@@ -181,10 +184,10 @@ def no_credit_message(provider: str, n_keys: int = 1) -> tuple[str, str]:
     else:
         en = f"Your {name} account is out of credit."
         km = f"គណនី {name} របស់អ្នកអស់ទឹកប្រាក់ហើយ។"
-    en += (f" Add credit at {where_en}, or add a key of another AI provider in "
-           "Settings → AI Providers, then try again.")
-    km += (f" សូមបញ្ចូលទឹកប្រាក់នៅ {where_km} ឬបន្ថែម key របស់អ្នកផ្ដល់ AI ផ្សេងនៅ "
-           "ការកំណត់ → អ្នកផ្ដល់ AI រួចសាកម្ដងទៀត។")
+    en += (f" Add credit at {where_en}, or pick another AI provider (one with a key) "
+           "in Settings → Per-feature routing, then try again.")
+    km += (f" សូមបញ្ចូលទឹកប្រាក់នៅ {where_km} ឬជ្រើសអ្នកផ្ដល់ AI ផ្សេង (ដែលមាន key) នៅ "
+           "ការកំណត់ → ការកំណត់ AI តាមមុខងារ រួចសាកម្ដងទៀត។")
     return en, km
 
 

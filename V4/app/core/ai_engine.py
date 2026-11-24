@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Callable
 import requests
 
 try:
-    from app.core.config_manager import DEFAULT_PRICES, PROVIDER_NAMES, price_for
+    from app.core.config_manager import DEFAULT_PRICES, FEATURES, PROVIDER_NAMES, price_for
     from app.core.errors import CancelledError, ProviderError
     from app.core.logger import LOG_BUS, get_logger
 except ImportError:  # pragma: no cover - direct script execution (__main__ tests)
@@ -30,7 +30,7 @@ except ImportError:  # pragma: no cover - direct script execution (__main__ test
     import sys
 
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
-    from app.core.config_manager import DEFAULT_PRICES, PROVIDER_NAMES, price_for
+    from app.core.config_manager import DEFAULT_PRICES, FEATURES, PROVIDER_NAMES, price_for
     from app.core.errors import CancelledError, ProviderError
     from app.core.logger import LOG_BUS, get_logger
 
@@ -67,6 +67,12 @@ _DEFAULT_FALLBACK_MODELS = {
     "gemini": ["gemini-flash-latest", "gemini-flash-lite-latest"],
 }
 _MODEL_BLOCK_S = 3600        # model out of quota / retired: skip it this long
+# A Gemini key that used up its own quota on a model (each Google project has
+# its own): per minute, it rests the retryDelay Google gives; per day, this
+# long. The other keys go on at once (2026-11-25: one key's per-minute limit
+# held a dub up 35-41 s while 7 other keys were free; one key's daily quota
+# blocked the model for every key).
+_KEY_REST_DAY_S = 3600
 _TIMEOUT_BLOCK_S = 600       # model left a request unanswered: skip it this long
 _BUSY_BLOCK_S = 300          # model overloaded ("high demand", HTTP 503/529): skip it this long
 # How long to wait for an answer while another model could take over. Over
@@ -75,6 +81,13 @@ _BUSY_BLOCK_S = 300          # model overloaded ("high demand", HTTP 503/529): s
 # go, waiting longer only holds the job up. The last model gets _HTTP_TIMEOUT.
 _FALLBACK_READ_S = 90
 _BUSY_MARKERS = ("high demand", "overloaded", "currently unavailable")
+# A model still overloaded when the route has nothing else left (the chosen
+# provider's other models busy too): wait this long, then try it again —
+# "high demand" spikes usually pass within minutes. Never another provider
+# instead (user's decision 2026-11-25: a busy Gemini went to OpenRouter keys
+# without credit, and the pause blamed OpenRouter's credit).
+_BUSY_WAITS = (30.0, 60.0, 90.0)
+_BUSY_KEYS = 3               # keys tried on an overloaded model with nowhere else to go
 _SLOW_NOTE_S = 30            # console note every this many seconds of waiting
 _MAX_KEY_WAIT_S = 90         # wait out key cooldowns up to this long per call
 _QUOTA_MARKERS = ("exceeded your current quota", "quota exceeded",
@@ -458,10 +471,10 @@ AI_ADVICE: dict[str, tuple[str, str]] = {
                 "សេវា AI មិនទទួល API key ទេ (ខុស ផុតកំណត់ ឬត្រូវបានបិទ)។ "
                 "សូមពិនិត្យវានៅ ការកំណត់ → អ្នកផ្ដល់ AI ឬបន្ថែម key ផ្សេងទៀត។"),
     "no_credit": ("The AI account is out of credit or quota. Top it up on the "
-                  "provider's website, or add a key of another provider in "
-                  "Settings → AI Providers.",
+                  "provider's website, or pick another provider (one with a key) in "
+                  "Settings → Per-feature routing.",
                   "គណនី AI អស់ទឹកប្រាក់ ឬអស់កូតាហើយ។ សូមបញ្ចូលទឹកប្រាក់នៅគេហទំព័ររបស់អ្នកផ្ដល់សេវា "
-                  "ឬបន្ថែម key របស់អ្នកផ្ដល់សេវាផ្សេងនៅ ការកំណត់ → អ្នកផ្ដល់ AI។"),
+                  "ឬជ្រើសអ្នកផ្ដល់សេវាផ្សេង (ដែលមាន key) នៅ ការកំណត់ → ការកំណត់ AI តាមមុខងារ។"),
     "busy": ("The AI service is busy or its rate limit is reached for now. "
              "Wait a few minutes, or add another key in Settings → AI Providers.",
              "សេវា AI រវល់ ឬដល់ដែនកំណត់ល្បឿនសម្រាប់ពេលនេះ។ សូមរង់ចាំពីរបីនាទី "
@@ -474,6 +487,25 @@ AI_ADVICE: dict[str, tuple[str, str]] = {
                 "មិនអាចភ្ជាប់ទៅសេវា AI បានទេ៖ សូមពិនិត្យការតភ្ជាប់អ៊ីនធឺណិត។"),
     "": ("No AI key could answer.", "គ្មាន AI key ណាអាចឆ្លើយបានទេ។"),
 }
+
+
+def _busy_error(provider: str, waited: float) -> ProviderError:
+    """The chosen provider's models stayed overloaded ("high demand"), even
+    after waiting: say that plainly (it is on the provider's side)."""
+    name = PROVIDER_NAMES.get(provider, provider)
+    mins = max(1, round(waited / 60)) if waited else 0
+    tried_en = (f"The app waited about {mins} min and tried again. " if mins else "")
+    tried_km = (f"កម្មវិធីបានរង់ចាំប្រហែល {mins} នាទី ហើយសាកម្ដងទៀត។ " if mins else "")
+    err = ProviderError(
+        en=(f"{name} is overloaded right now (\"high demand\" on {name}'s side, not your "
+            f"keys). {tried_en}This usually passes within minutes: run the task again a "
+            f"little later, or pick another {name} model in Settings → Per-feature routing."),
+        km=(f"{name} កំពុងរវល់ខ្លាំងពេលនេះ (\"high demand\" នៅខាង {name} មិនមែន key "
+            f"របស់អ្នកទេ)។ {tried_km}ជាធម្មតាវាបាត់វិញក្នុងរយៈពេលពីរបីនាទី៖ សូមដំណើរការការងារនេះ"
+            f"ម្ដងទៀតបន្តិចក្រោយ ឬជ្រើសម៉ូដែល {name} ផ្សេងនៅ ការកំណត់ → ការកំណត់ AI តាមមុខងារ។"),
+        provider=provider, status_code=503, retryable=False)
+    err.plain = True
+    return err
 
 
 def ai_failure_kind(exc: BaseException) -> str:
@@ -984,6 +1016,7 @@ class AIEngine:
         last_error: ProviderError | None = None
         first_plain: ProviderError | None = None    # e.g. the chosen provider out of credit
         waited = 0.0
+        busy_waited = 0.0
         waiter = cancel if cancel is not None else threading.Event()
         upstream_retried: set[tuple[str, str]] = set()
 
@@ -991,134 +1024,213 @@ class AIEngine:
         # unless every target is: then trying them beats failing at once
         now = time.time()
         targets = [t for t in attempts if self._blocked_models.get(t, 0.0) <= now] or attempts
-        for ti, (prov, mdl) in enumerate(targets):
-            _check_cancel(cancel)
-            tried_keys: set[str] = set()
-            timeouts = 0
-            while True:
+        busy_round = 0
+        busy_err: ProviderError | None = None      # this round's overload, if any
+        while True:
+            busy_now: list[tuple[str, str]] = []
+            busy_err = None
+            for ti, (prov, mdl) in enumerate(targets):
                 _check_cancel(cancel)
-                try:
-                    key = pool.acquire(prov)
-                except ProviderError as exc:
-                    last_error = exc
-                    if first_plain is None and getattr(exc, "plain", False):
-                        first_plain = exc
-                    wait = float(getattr(exc, "retry_after", 0) or 0)
-                    later = next((t for t in targets[ti + 1:]
-                                  if t[0] != prov and pool.has_usable(t[0])), None)
-                    if later is not None and self.config.get_keys(prov):
-                        # this provider's keys are all cooling down / out of
-                        # credit, another provider's key works now: go on there
-                        msg = (f"all {prov} keys are rate-limited or out of credit — "
-                               f"switching to {later[0]}/{later[1]}")
-                        log.warning(msg)
-                        LOG_BUS.publish(f"[ai] {msg}")
-                        break
-                    if exc.retryable and wait and waited + wait <= _MAX_KEY_WAIT_S:
-                        # every key is in a short cooldown: wait instead of failing
-                        log.info("chat: all %s keys cooling down; waiting %.0fs", prov, wait)
-                        if waiter.wait(wait):
-                            raise CancelledError("operation cancelled")
-                        waited += wait
-                        tried_keys.clear()
-                        continue
-                    log.warning("chat: no usable key for %s (%s)", prov, exc.en)
-                    break  # move to fallback model / provider
-                if key in tried_keys:
-                    break  # round-robin wrapped: all keys tried for this call
-                tried_keys.add(key)
-                # another model that could answer instead: don't wait minutes here
-                later = next((t for t in targets[ti + 1:] if pool.has_usable(t[0])), None)
-                self._tls.read_s = _FALLBACK_READ_S if later is not None else 0
-                try:
-                    result = self._call_with_retries(
-                        prov, key, mdl, messages, system, temperature,
-                        max_tokens, json_mode, cancel,
-                        **({"images": images} if images else {}))
-                except CancelledError:
-                    raise
-                except ProviderError as exc:
-                    last_error = exc
-                    kind = getattr(exc, "model_problem", "")
-                    if kind == "timeout":
-                        timeouts += 1
-                        after = int(getattr(exc, "after", 0) or _HTTP_TIMEOUT[1])
-                        if later is None and timeouts < 2:
-                            # nothing to fall back to: one more try
-                            LOG_BUS.publish(f"[ai] {prov}/{mdl} did not answer within "
-                                            f"{after} s — trying once more")
-                            tried_keys.discard(key)
-                            continue
-                        # skip it on the next calls too while it hangs
-                        self._blocked_models[(prov, mdl)] = time.time() + _TIMEOUT_BLOCK_S
-                        msg = (f"{prov}/{mdl} did not answer within {after} s — "
-                               + (f"trying {later[0]}/{later[1]}"
-                                  if later is not None else "giving up; try again later or "
-                                  "pick another model in Settings → Routing"))
-                        log.warning(msg)
-                        LOG_BUS.publish(f"[ai] {msg}")
-                        break
-                    if kind == "busy":
-                        if later is None:
-                            continue    # nowhere else to go: the next key (it may get through)
-                        # overloaded for every key alike: the next model now,
-                        # and the next requests skip this one for a while
-                        self._blocked_models[(prov, mdl)] = time.time() + _BUSY_BLOCK_S
-                        msg = (f"{prov}/{mdl} is overloaded (high demand) — trying "
-                               f"{later[0]}/{later[1]}")
-                        log.warning(msg)
-                        LOG_BUS.publish(f"[ai] {msg}")
-                        break
-                    if kind:
-                        # retired or out of quota: other keys won't help
-                        self._blocked_models[(prov, mdl)] = time.time() + _MODEL_BLOCK_S
-                        msg = (f"{prov} model '{mdl}' is "
-                               + ("retired / not available" if kind == "retired"
-                                  else "out of quota")
-                               + " — trying the next model. Update Settings → Routing.")
-                        log.warning(msg)
-                        LOG_BUS.publish(f"[ai] {msg}")
-                        break
-                    if ("provider returned error" in exc.en.lower()
-                            and exc.status_code != 429
-                            and (prov, mdl) not in upstream_retried):
-                        # OpenRouter's wrapper for a hiccup at the model's own
-                        # provider (arrives as HTTP 400, which otherwise means a
-                        # bad request): the same call once more, a moment later
-                        upstream_retried.add((prov, mdl))
-                        LOG_BUS.publish(f"[ai] {prov}/{mdl}: the model's provider returned "
-                                        "an error — trying once more")
-                        tried_keys.discard(key)
-                        if waiter.wait(2.0):
-                            raise CancelledError("operation cancelled")
-                        continue
-                    if _is_request_error(exc):
-                        # bad model id, prompt too long, unsupported field…:
-                        # every key fails the same way, so try the next model
-                        log.warning("chat: %s/%s refused the request (%s); "
-                                    "not retrying with other keys", prov, mdl, exc.en)
-                        break
-                    continue  # next key
-                finally:
-                    self._tls.read_s = 0
-                # success
-                text, in_t, out_t = result
-                try:
-                    self.config.record_usage(prov, mdl, in_t, out_t)
-                except Exception:  # accounting must never break a good call
-                    log.exception("record_usage failed")
-                if json_mode:
+                tried_keys: set[str] = set()
+                timeouts = 0
+                busy_tries = 0
+                while True:
+                    _check_cancel(cancel)
                     try:
-                        parsed = extract_json(text)
-                        text = json.dumps(parsed, ensure_ascii=False)
-                    except ValueError:
-                        log.warning("json_mode: could not salvage JSON from %s reply", prov)
-                if (prov, mdl) != attempts[0]:
-                    LOG_BUS.publish(f"[ai] answered by fallback {prov}/{mdl}")
-                return ChatResult(text=text, in_tokens=in_t, out_tokens=out_t,
-                                  provider=prov, model=mdl)
+                        key = pool.acquire(prov)
+                    except ProviderError as exc:
+                        last_error = exc
+                        if first_plain is None and getattr(exc, "plain", False):
+                            first_plain = exc
+                        wait = float(getattr(exc, "retry_after", 0) or 0)
+                        later = next((t for t in targets[ti + 1:]
+                                      if t[0] != prov and pool.has_usable(t[0])), None)
+                        if later is not None and self.config.get_keys(prov):
+                            # this provider's keys are all cooling down / out of
+                            # credit, another provider's key works now: go on there
+                            msg = (f"all {prov} keys are rate-limited or out of credit — "
+                                   f"switching to {later[0]}/{later[1]}")
+                            log.warning(msg)
+                            LOG_BUS.publish(f"[ai] {msg}")
+                            break
+                        if exc.retryable and wait and waited + wait <= _MAX_KEY_WAIT_S:
+                            # every key is in a short cooldown: wait instead of failing
+                            log.info("chat: all %s keys cooling down; waiting %.0fs", prov, wait)
+                            if waiter.wait(wait):
+                                raise CancelledError("operation cancelled")
+                            waited += wait
+                            tried_keys.clear()
+                            continue
+                        log.warning("chat: no usable key for %s (%s)", prov, exc.en)
+                        break  # move to fallback model / provider
+                    if key in tried_keys:
+                        # round-robin wrapped: all keys tried for this call
+                        now = time.time()
+                        rests = [self._key_rest.get((prov, k, mdl)) for k in tried_keys]
+                        rests = [r for r in rests if r and r[0] > now]
+                        if rests:
+                            later = next((t for t in targets[ti + 1:]
+                                          if pool.has_usable(t[0])), None)
+                            minute = [r[0] for r in rests if r[1] == "minute"]
+                            if minute and later is None and waited + (min(minute) - now) \
+                                    <= _MAX_KEY_WAIT_S:
+                                # every key at its per-minute limit, nothing
+                                # else to ask: wait for the first one
+                                pause = max(0.0, min(minute) - now) + 0.1   # timers wake early
+                                msg = (f"{prov}/{mdl}: every key is at its per-minute limit "
+                                       f"— waiting {pause:.0f} s")
+                                log.info(msg)
+                                LOG_BUS.publish(f"[ai] {msg}")
+                                if waiter.wait(pause):
+                                    raise CancelledError("operation cancelled")
+                                waited += pause
+                                tried_keys.clear()
+                                continue
+                            if not minute:
+                                # every key used up the day's quota on it
+                                self._blocked_models[(prov, mdl)] = now + _KEY_REST_DAY_S
+                            msg = (f"{prov} model '{mdl}': "
+                                   + ("every key is at its per-minute limit"
+                                      if minute else
+                                      f"all {len(rests)} key(s) used up today's quota")
+                                   + (f" — trying {later[0]}/{later[1]}" if later is not None
+                                      else ""))
+                            log.warning(msg)
+                            LOG_BUS.publish(f"[ai] {msg}")
+                        break
+                    tried_keys.add(key)
+                    rest = self._key_rest.get((prov, key, mdl))
+                    if rest and rest[0] > time.time():
+                        continue    # this key's own limit on this model: the next key
+                    # another model that could answer instead: don't wait minutes here
+                    later = next((t for t in targets[ti + 1:] if pool.has_usable(t[0])), None)
+                    self._tls.read_s = _FALLBACK_READ_S if later is not None else 0
+                    try:
+                        result = self._call_with_retries(
+                            prov, key, mdl, messages, system, temperature,
+                            max_tokens, json_mode, cancel,
+                            **({"images": images} if images else {}))
+                    except CancelledError:
+                        raise
+                    except ProviderError as exc:
+                        last_error = exc
+                        kind = getattr(exc, "model_problem", "")
+                        if kind == "timeout":
+                            timeouts += 1
+                            after = int(getattr(exc, "after", 0) or _HTTP_TIMEOUT[1])
+                            if later is None and timeouts < 2:
+                                # nothing to fall back to: one more try
+                                LOG_BUS.publish(f"[ai] {prov}/{mdl} did not answer within "
+                                                f"{after} s — trying once more")
+                                tried_keys.discard(key)
+                                continue
+                            # skip it on the next calls too while it hangs
+                            self._blocked_models[(prov, mdl)] = time.time() + _TIMEOUT_BLOCK_S
+                            msg = (f"{prov}/{mdl} did not answer within {after} s — "
+                                   + (f"trying {later[0]}/{later[1]}"
+                                      if later is not None else "giving up; try again later or "
+                                      "pick another model in Settings → Routing"))
+                            log.warning(msg)
+                            LOG_BUS.publish(f"[ai] {msg}")
+                            break
+                        if kind == "busy":
+                            busy_tries += 1
+                            if later is None and busy_tries < _BUSY_KEYS:
+                                continue    # nowhere else to go: the next key (it may get through)
+                            if (prov, mdl) not in busy_now:
+                                busy_now.append((prov, mdl))
+                            busy_err = exc
+                            if later is None:
+                                break       # waited out below, then tried again
+                            # overloaded for every key alike: the next model now,
+                            # and the next requests skip this one for a while
+                            self._blocked_models[(prov, mdl)] = time.time() + _BUSY_BLOCK_S
+                            msg = (f"{prov}/{mdl} is overloaded (high demand) — trying "
+                                   f"{later[0]}/{later[1]}")
+                            log.warning(msg)
+                            LOG_BUS.publish(f"[ai] {msg}")
+                            break
+                        if kind == "key_quota":
+                            wait_s = float(getattr(exc, "retry_after", 0) or 0)
+                            minute = (getattr(exc, "quota_scope", "") != "day"
+                                      and 0 < wait_s <= 65)
+                            self._key_rest[(prov, key, mdl)] = (
+                                time.time() + (wait_s + 1 if minute else _KEY_REST_DAY_S),
+                                "minute" if minute else "day")
+                            log.info("%s key %s: %s quota used up on %s — the next key",
+                                     prov, _mask_key(key), "per-minute" if minute else "daily",
+                                     mdl)
+                            continue    # the next key, same model
+                        if kind:
+                            # retired or out of quota: other keys won't help
+                            self._blocked_models[(prov, mdl)] = time.time() + _MODEL_BLOCK_S
+                            msg = (f"{prov} model '{mdl}' is "
+                                   + ("retired / not available" if kind == "retired"
+                                      else "out of quota")
+                                   + " — trying the next model. Update Settings → Routing.")
+                            log.warning(msg)
+                            LOG_BUS.publish(f"[ai] {msg}")
+                            break
+                        if ("provider returned error" in exc.en.lower()
+                                and exc.status_code != 429
+                                and (prov, mdl) not in upstream_retried):
+                            # OpenRouter's wrapper for a hiccup at the model's own
+                            # provider (arrives as HTTP 400, which otherwise means a
+                            # bad request): the same call once more, a moment later
+                            upstream_retried.add((prov, mdl))
+                            LOG_BUS.publish(f"[ai] {prov}/{mdl}: the model's provider returned "
+                                            "an error — trying once more")
+                            tried_keys.discard(key)
+                            if waiter.wait(2.0):
+                                raise CancelledError("operation cancelled")
+                            continue
+                        if _is_request_error(exc):
+                            # bad model id, prompt too long, unsupported field…:
+                            # every key fails the same way, so try the next model
+                            log.warning("chat: %s/%s refused the request (%s); "
+                                        "not retrying with other keys", prov, mdl, exc.en)
+                            break
+                        continue  # next key
+                    finally:
+                        self._tls.read_s = 0
+                    # success
+                    text, in_t, out_t = result
+                    try:
+                        self.config.record_usage(prov, mdl, in_t, out_t)
+                    except Exception:  # accounting must never break a good call
+                        log.exception("record_usage failed")
+                    if json_mode:
+                        try:
+                            parsed = extract_json(text)
+                            text = json.dumps(parsed, ensure_ascii=False)
+                        except ValueError:
+                            log.warning("json_mode: could not salvage JSON from %s reply", prov)
+                    if (prov, mdl) != attempts[0]:
+                        LOG_BUS.publish(f"[ai] answered by fallback {prov}/{mdl}")
+                    return ChatResult(text=text, in_tokens=in_t, out_tokens=out_t,
+                                      provider=prov, model=mdl)
+            if busy_now and busy_round < len(_BUSY_WAITS):
+                # overloaded, and nothing else the route names could answer:
+                # wait, then the same model(s) again
+                wait = _BUSY_WAITS[busy_round]
+                busy_round += 1
+                names = ", ".join(f"{p}/{m}" for p, m in busy_now)
+                msg = (f"{names} overloaded (high demand) — waiting {wait:.0f} s, then "
+                       f"trying again ({busy_round}/{len(_BUSY_WAITS)})")
+                log.warning(msg)
+                LOG_BUS.publish(f"[ai] {msg}")
+                if waiter.wait(wait):
+                    raise CancelledError("operation cancelled")
+                busy_waited += wait
+                for t in busy_now:
+                    self._blocked_models.pop(t, None)
+                targets = busy_now
+                continue
+            break
 
         if last_error is not None:
+            if busy_err is not None and first_plain is None:
+                raise _busy_error(busy_err.provider or busy_now[0][0], busy_waited)
             if first_plain is not None:
                 # it already says what happened and what to do ("Your
                 # OpenRouter account is out of credit…"): no technical
@@ -1146,6 +1258,9 @@ class AIEngine:
         )
 
     _blocked_models: dict = {}
+    # (provider, key, model) -> (until, "minute" | "day"): a key's own quota
+    # on a model is used up; shared by every engine (parallel dub batches)
+    _key_rest: dict = {}
     # per thread (dub batches run side by side): the answer wait of the call
     # being made, 0 = _HTTP_TIMEOUT
     _tls = threading.local()
@@ -1159,8 +1274,10 @@ class AIEngine:
     def _resolve_targets(self, feature: str | None, provider: str | None,
                          model: str | None) -> list[tuple[str, str]]:
         """Ordered (provider, model) attempts: the route, its fallback, the
-        provider's fallback models, and — if the route's provider has no keys —
-        the default route of a provider that has keys."""
+        provider's fallback models, and — if the route's provider has no keys
+        at all — the default route of a provider that has keys. Never another
+        provider just because it has a key: only what Settings → Routing
+        names (user's decision 2026-11-25)."""
         attempts = self._route_targets(feature, provider, model)
         if provider:            # explicit provider+model: no substitutions
             return attempts
@@ -1184,26 +1301,6 @@ class AIEngine:
                     extra += [(d.provider, fm) for fm in self._fallback_models(d.provider)]
             except Exception:
                 pass
-        # last resort: every other provider that has an API key, on the model
-        # set for it in Settings — when all of the route's keys are
-        # rate-limited or out of credit the work goes on there instead of
-        # stopping (the default provider first)
-        listed = {p for p, _m in attempts + extra}
-        try:
-            first = self.config._default_route().provider
-        except Exception:
-            first = ""
-        for prov in sorted(keyed, key=lambda q: q != first):
-            if prov in listed:
-                continue
-            try:
-                mdl = self.config.provider_model(prov)
-            except Exception:
-                mdl = ""
-            if mdl:
-                extra.append((prov, mdl))
-                extra += [(prov, fm) for fm in self._fallback_models(prov)]
-                listed.add(prov)
         out: list[tuple[str, str]] = []
         for t in attempts + extra:
             if t not in out:
@@ -1281,16 +1378,10 @@ class AIEngine:
                     raise
                 if (provider == "gemini" and exc.status_code == 429
                         and any(m in low for m in _QUOTA_MARKERS)):
-                    wait = float(getattr(exc, "retry_after", 0) or 0)
-                    if (getattr(exc, "quota_scope", "") != "day" and 0 < wait <= 65
-                            and attempt < _MAX_TRIES_PER_KEY - 1):
-                        # per-minute limit: wait it out on the same key
-                        log.info("gemini per-minute limit on %s; waiting %.0fs", model, wait)
-                        if waiter.wait(wait + 1):
-                            raise CancelledError("operation cancelled")
-                        continue
-                    # daily quota (per model): the key still works for other models
-                    exc.model_problem = "quota"
+                    # this key's own limit on this model (per minute or per
+                    # day): chat() rests the key on this model and goes on
+                    # with the next key; the key still works for other models
+                    exc.model_problem = "key_quota"
                     raise
                 if not exc.retryable:
                     pool.report_failure(provider, key, exc.status_code, exc.en)
@@ -1335,14 +1426,28 @@ class AIEngine:
                 return (i, low)
         return (len(cls._IMAGE_PREFERENCE), low)
 
+    def chosen_providers(self) -> set[str]:
+        """The providers Settings → Routing names: each feature's route and
+        its fallback (a feature without a route: the default route)."""
+        out: set[str] = set()
+        for feature in FEATURES:
+            try:
+                r = self.config.get_route(feature)
+            except Exception:
+                continue
+            out |= {p for p in (r.provider, r.fallback_provider) if p}
+        return out
+
     def image_models(self) -> list[tuple[str, str]]:
         """(provider, model) that can edit a picture, cheapest first: the
         Gemini image models the Gemini key lists, then the same models
-        through OpenRouter. Setting poster.image_model ("gemini/<model>" or
-        "openrouter/<model>") puts that one first."""
+        through OpenRouter — of the providers Settings → Routing names.
+        Setting poster.image_model ("gemini/<model>" or "openrouter/<model>")
+        puts that one first."""
         out: list[tuple[str, str]] = []
+        chosen = self.chosen_providers()
         for prov in ("gemini", "openrouter"):
-            if not self.config.get_keys(prov):
+            if not self.config.get_keys(prov) or prov not in chosen:
                 continue
             names = AIEngine._image_model_cache.get(prov)
             if names is None:
@@ -1438,10 +1543,12 @@ class AIEngine:
             raise ProviderError(
                 en=("No key can edit pictures: Google gives free Gemini keys no picture "
                     "quota (\"limit: 0\"). It needs a Gemini key with billing turned on "
-                    "(about US$0.04 a picture) or OpenRouter credit."),
+                    "(about US$0.04 a picture), or OpenRouter credit with the Poster route on "
+                    "OpenRouter (Settings → Per-feature routing)."),
                 km=("គ្មាន key ណាអាចកែរូបភាពបានទេ៖ Google មិនផ្ដល់កូតាកែរូបភាពឲ្យ Gemini "
                     "key ឥតគិតថ្លៃទេ (\"limit: 0\")។ ត្រូវការ Gemini key ដែលបើកការបង់ប្រាក់ "
-                    "(ប្រហែល US$0.04 ក្នុងមួយរូប) ឬទឹកប្រាក់ OpenRouter។"),
+                    "(ប្រហែល US$0.04 ក្នុងមួយរូប) ឬទឹកប្រាក់ OpenRouter ដោយកំណត់ Poster ទៅ "
+                    "OpenRouter (ការកំណត់ → ការកំណត់ AI តាមមុខងារ)។"),
                 provider="gemini", status_code=429, retryable=False)
         detail = "; ".join(errors[-3:]) or (last.en if last else "no model answered")
         raise ProviderError(
@@ -2019,6 +2126,7 @@ if __name__ == "__main__":
     import tempfile
     from app.core.config_manager import ConfigManager, Route
     _BACKOFF_DELAYS = (0.0, 0.0, 0.0)          # no real waits in the test
+    _BUSY_WAITS = (0.0, 0.0, 0.0)
     _MAX_KEY_WAIT_S = 0
     cfg = ConfigManager(pathlib.Path(tempfile.mkdtemp()) / "t.db")
     cfg.set_route("translate_draft", Route(provider="openrouter",
@@ -2050,9 +2158,22 @@ if __name__ == "__main__":
               ai_unavailable(exc))
     cfg.add_keys("gemini", ["gm-key"])
     calls.clear()
+    try:
+        eng.chat(feature="translate_draft", messages=msg)
+        other = None
+    except ProviderError as exc:
+        other = exc
+    check("all OpenRouter keys limited, a Gemini key saved but not in Routing: it is not "
+          "used (only what Settings → Routing names)",
+          other is not None and not any(p == "gemini" for p, _k in calls))
+    cfg.set_route("translate_draft", Route(provider="openrouter",
+                                           model="google/gemini-2.5-flash",
+                                           fallback_provider="gemini",
+                                           fallback_model="gemini-flash-lite-latest"))
+    calls.clear()
     t0 = time.monotonic()
     r = eng.chat(feature="translate_draft", messages=msg)
-    check("all OpenRouter keys limited: switches to the Gemini key, with no fallback set",
+    check("…with Gemini as the route's fallback: switches to the Gemini key",
           r.provider == "gemini" and r.text == "answer from gm-key")
     check("…at once, without waiting out the cooldown",
           time.monotonic() - t0 < 5 and all(p == "gemini" for p, _k in calls))
@@ -2109,6 +2230,10 @@ if __name__ == "__main__":
     eng._dispatch_chat = disp
     for k in cfg.get_keys("openrouter"):
         cfg.set_key_status("openrouter", k.key, "valid")
+    rt = cfg.get_route("translate_draft")
+    cfg.set_route("translate_draft", Route(provider=rt.provider, model=rt.model,
+                                           fallback_provider="gemini",
+                                           fallback_model="gemini-flash-lite-latest"))
     r = eng.chat(feature="translate_draft", messages=msg)
     check("a blocked reply tries another model, and the key stays valid",
           r.text == "from gemini"
@@ -2170,8 +2295,135 @@ if __name__ == "__main__":
         alone = None
     except ProviderError as exc:
         alone = exc
-    check("an overloaded model with nowhere else to go still gets every key",
+    check("an overloaded model with nowhere else to go gets up to 3 keys a round",
           alone is not None and len({k for m, k, _w in seen if m == "busy-alone"}) == 3)
+    rounds = [m for m, _k, _w in seen].count("busy-alone") // (3 * _MAX_TRIES_PER_KEY)
+    check(f"…is waited out and tried again {len(_BUSY_WAITS)} times before the task pauses",
+          rounds == 1 + len(_BUSY_WAITS))
+    check("…and the pause says the model is overloaded, plainly (not 'all providers "
+          "failed', not credit)",
+          alone is not None and alone.en.startswith("Gemini is overloaded right now")
+          and "high demand" in alone.km and getattr(alone, "plain", False)
+          and ai_failure_kind(alone) == "busy" and "credit" not in alone.en.lower())
+
+    # the user's case (25 Nov): every route on Gemini, both Gemini models busy,
+    # OpenRouter keys saved (out of credit): OpenRouter is never asked
+    cfg.set_route("translate_draft", Route(provider="gemini", model="busy-model"))
+    cfg.set("provider.gemini.fallback_models", ["busy-alone"])
+    cfg.add_keys("openrouter", ["or-empty"])
+    AIEngine._blocked_models.clear()
+    asked_or: list[str] = []
+    calm = {"after": 10 ** 9}
+
+    def crowded2(provider, key, model, *a, **k):
+        if provider == "openrouter":
+            asked_or.append(model)
+            raise ProviderError("openrouter HTTP 402: Insufficient credits", provider=provider,
+                                status_code=402, retryable=False)
+        seen.append((model, key, 0))
+        if len(seen) > calm["after"]:
+            return "answer after the wait", 1, 1
+        raise ProviderError("gemini HTTP 503: This model is currently experiencing high "
+                            "demand.", provider=provider, status_code=503, retryable=True)
+
+    eng._dispatch_chat = crowded2
+    seen.clear()
+    try:
+        eng.chat(feature="translate_draft", messages=msg)
+        both = None
+    except ProviderError as exc:
+        both = exc
+    check("all routes on Gemini, Gemini busy: the OpenRouter keys are never asked, and the "
+          "pause names Gemini's overload (not OpenRouter's credit)",
+          not asked_or and both is not None and "Gemini is overloaded" in both.en
+          and "OpenRouter" not in both.en)
+    AIEngine._blocked_models.clear()
+    seen.clear()
+    calm["after"] = 3 + 3 * _MAX_TRIES_PER_KEY     # the spike passes during the first wait
+    r = eng.chat(feature="translate_draft", messages=msg)
+    check("…the spike passes during the wait: the same Gemini answers, the task goes on",
+          r.text == "answer after the wait" and r.provider == "gemini" and not asked_or)
+    cfg.close()
+
+    print("one Gemini key's own quota (per minute / per day):")
+    cfg = ConfigManager(pathlib.Path(tempfile.mkdtemp()) / "t6.db")
+    cfg.set_route("translate_draft", Route(provider="gemini", model="m1"))
+    cfg.set("provider.gemini.fallback_models", [])
+    cfg.add_keys("gemini", ["qk-A", "qk-B", "qk-C"])
+    eng = AIEngine(cfg)
+    AIEngine._blocked_models.clear()
+    AIEngine._key_rest.clear()
+    asked: list[tuple[str, str]] = []
+    limits: dict = {}
+
+    def quota(provider, key, model, *a, **k):
+        asked.append((key, model))
+        lim = limits.get((key, model))
+        if lim:
+            scope, after = lim
+            err = ProviderError("gemini HTTP 429: You exceeded your current quota, please "
+                                "check your plan and billing details. Quota exceeded for "
+                                "metric: generate_content_free_tier_requests",
+                                provider=provider, status_code=429, retryable=True)
+            err.quota_scope, err.retry_after = scope, after
+            if scope == "minute" and after < 5:
+                limits.pop((key, model))        # free again after its short rest
+            raise err
+        return f"{key} on {model}", 1, 1
+
+    eng._dispatch_chat = quota
+    limits[("qk-A", "m1")] = ("minute", 30.0)
+    t0 = time.monotonic()
+    got = [eng.chat(feature="translate_draft", messages=msg).text for _ in range(4)]
+    check("one key at its per-minute limit: the next key answers at once (no 30 s wait)",
+          time.monotonic() - t0 < 3 and all(g.startswith(("qk-B", "qk-C")) for g in got))
+    check("…and that key is not asked again on that model while it rests",
+          [k for k, _m in asked].count("qk-A") <= 1)
+    AIEngine._key_rest.clear()
+    limits.clear()
+    asked.clear()
+    limits[("qk-A", "m1")] = ("day", 40000.0)
+    limits[("qk-B", "m1")] = ("day", 40000.0)
+    got = [eng.chat(feature="translate_draft", messages=msg).text for _ in range(3)]
+    check("two keys out of today's quota on the model: the third key does the work, on the "
+          "same model (it is not blocked for every key)",
+          got == ["qk-C on m1"] * 3)
+    check("…the used-up keys are asked once each, not again",
+          [k for k, _m in asked].count("qk-A") == 1 and [k for k, _m in asked].count("qk-B") == 1)
+    cfg.set_route("translate_polish", Route(provider="gemini", model="m2"))
+    r = eng.chat(feature="translate_polish", messages=msg)
+    check("…a key out of quota on one model still works for another model",
+          r.text.endswith("on m2"))
+    AIEngine._key_rest.clear()
+    limits.clear()
+    for k in ("qk-A", "qk-B", "qk-C"):
+        limits[(k, "m1")] = ("day", 40000.0)
+    cfg.set("provider.gemini.fallback_models", ["m2"])
+    asked.clear()
+    r = eng.chat(feature="translate_draft", messages=msg)
+    check("every key out of today's quota on the model: the next model answers",
+          r.text.endswith("on m2") and {k for k, m in asked if m == "m1"} == {"qk-A", "qk-B", "qk-C"})
+    asked.clear()
+    r = eng.chat(feature="translate_draft", messages=msg)
+    check("…and the next request goes straight to it", asked[0][1] == "m2")
+    cfg.close()
+    cfg = ConfigManager(pathlib.Path(tempfile.mkdtemp()) / "t7.db")
+    cfg.set_route("translate_draft", Route(provider="gemini", model="m1"))
+    cfg.set("provider.gemini.fallback_models", [])
+    cfg.add_keys("gemini", ["solo"])
+    eng = AIEngine(cfg)
+    eng._dispatch_chat = quota
+    AIEngine._blocked_models.clear()
+    AIEngine._key_rest.clear()
+    limits.clear()
+    limits[("solo", "m1")] = ("minute", 0.3)
+    _MAX_KEY_WAIT_S = 90                       # this test waits for real (~1.4 s)
+    t0 = time.monotonic()
+    r = eng.chat(feature="translate_draft", messages=msg)
+    check("one key, per-minute limit, nothing else to ask: waited out, then it answers",
+          r.text == "solo on m1" and 1.0 <= time.monotonic() - t0 < 5)
+    _MAX_KEY_WAIT_S = 0
+    AIEngine._key_rest.clear()
     cfg.close()
 
     print("no key / why no AI answered:")
@@ -2257,6 +2509,10 @@ if __name__ == "__main__":
     check("a balance too small to be worth it is not asked again",
           tiny is not None and asked == [8192, 8192] and ai_failure_kind(tiny) == "no_credit")
     cfg.add_keys("gemini", ["gm-key"])
+    rt = cfg.get_route("recap")
+    cfg.set_route("recap", Route(provider=rt.provider, model=rt.model,
+                                 fallback_provider="gemini",
+                                 fallback_model="gemini-flash-lite-latest"))
     cfg.key_pool.report_failure("gemini", "gm-key", 429,
                                 "gemini HTTP 429: Quota exceeded for metric: free_tier_requests")
     try:
@@ -2427,6 +2683,18 @@ if __name__ == "__main__":
           res.data == png and res.provider == "openrouter"
           and res.model == "google/gemini-2.5-flash-image"
           and posted[0][1]["modalities"] == ["image", "text"])
+    or_cfg.add_keys("gemini", ["gm-key"])
+    or_cfg.set_route("poster", Route(provider="gemini", model="gemini-flash-lite-latest"))
+    for f in ("translate_draft", "translate_polish", "recap"):
+        or_cfg.set_route(f, Route(provider="gemini", model="gemini-flash-lite-latest"))
+    AIEngine._image_model_cache.clear()
+    oe.list_models = lambda prov: (["gemini-2.5-flash-image"] if prov == "gemini"
+                                   else ["google/gemini-2.5-flash-image"])
+    check("every route on Gemini: pictures only through Gemini, never the saved OpenRouter key",
+          oe.image_models() == [("gemini", "gemini-2.5-flash-image")])
+    or_cfg.set("poster.image_model", "openrouter/google/gemini-2.5-flash-image")
+    check("…unless the picture model chosen in Settings is an OpenRouter one",
+          oe.image_models()[0] == ("openrouter", "google/gemini-2.5-flash-image"))
     AIEngine._image_model_cache.clear()
     ed_cfg.close()
     or_cfg.close()

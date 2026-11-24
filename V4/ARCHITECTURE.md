@@ -174,10 +174,25 @@ class AIEngine:
     # feature -> Route from config (primary then fallback). Key rotation via
     # KeyPool; on retryable failure: backoff 1s,2s,4s (max 3 tries per key),
     # then next key; exhausts all keys of primary -> fallback provider ->
-    # the provider's fallback models -> every other provider that has a key
-    # (its Settings model, default provider first) -> ProviderError(bilingual).
+    # the provider's fallback models -> ProviderError(bilingual). Only what
+    # Settings -> Routing names (2026-11-25, the user's choice): never another
+    # provider just because it has a key (the default route only when the
+    # route's provider has no key at all); chosen_providers() = the routes'
+    # providers + fallbacks, also for image_models() (+ poster.image_model).
+    # A model overloaded ("high demand", 503/529) with nothing left in its
+    # route: up to _BUSY_KEYS keys, then waited out _BUSY_WAITS (30/60/90 s)
+    # and tried again; then _busy_error(): a plain "Gemini is overloaded right
+    # now" (kind "busy"), not a later provider's credit.
     # When all keys of a provider are cooling down / out of credit and a later
-    # provider has a usable key, it switches at once (no 90 s cooldown wait).
+    # provider in the route has a usable key, it switches at once (no 90 s
+    # cooldown wait).
+    # Gemini 429 "exceeded your current quota" = that KEY's limit on that model
+    # (model_problem "key_quota"): _key_rest[(provider, key, model)] = (until,
+    # "minute" | "day") — retryDelay+1 s per minute, _KEY_REST_DAY_S per day —
+    # and the next key at once (no waiting on the same key). When the keys wrap
+    # and all rest: per minute + nothing later in the route -> wait for the
+    # first (within _MAX_KEY_WAIT_S); all per day -> the model is blocked and
+    # the next model answers.
     # ai_unavailable(exc): no AI could answer (limit, credit, budget, offline);
     # dub passes then stop the task ("paused", resumable) instead of skipping.
     # No key for any provider: ProviderError(NO_KEY_EN, provider="no_key")

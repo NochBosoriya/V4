@@ -645,12 +645,12 @@ class SettingsTab(QWidget):
         if names("credit"):
             lines.append(tr("settings.no_credit_warning",
                             "Out of credit: {names}. Add credit on the provider's website, "
-                            "or add a key of another provider.")
+                            "or pick another provider in Per-feature routing.")
                          .replace("{names}", names("credit")))
         if names("quota"):
             lines.append(tr("settings.quota_warning",
-                            "Quota used up for now: {names}. It resets by itself, or add a "
-                            "key of another provider.")
+                            "Quota used up for now: {names}. It resets by itself, or pick "
+                            "another provider in Per-feature routing.")
                          .replace("{names}", names("quota")))
         self.quota_banner.setText("\n".join(lines))
         self.quota_banner.setVisible(bool(lines))
