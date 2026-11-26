@@ -191,13 +191,33 @@ class AIEngine:
     # "minute" | "day") — retryDelay+1 s per minute, _KEY_REST_DAY_S per day —
     # and the next key at once (no waiting on the same key). When the keys wrap
     # and all rest: per minute + nothing later in the route -> wait for the
-    # first (within _MAX_KEY_WAIT_S); all per day -> the model is blocked and
-    # the next model answers.
+    # first (within _MAX_KEY_WAIT_S); all per day -> the next model answers
+    # (the model itself is not blocked: each key rests on its own and is
+    # skipped without a request, so a key added later is tried at once —
+    # until 2026-11-26 the model was blocked). A day's rest lasts until Google's reset,
+    # quota_reset_local() = midnight Pacific (15:00 in Cambodia), +60 s
+    # (_day_rest_s; an unclear 429 scope: _KEY_REST_DAY_S).
+    # Nothing answered in a round (2026-11-26; three real dub pauses said "out
+    # of credit" while the route's other models were only busy): the models
+    # skipped at the start because _block_kind says "busy"/"timeout"
+    # (held_back) are asked at once; then a model whose keys were all at their
+    # per-minute limit (minute_seen) is waited for (within _MAX_KEY_WAIT_S);
+    # then the overloaded ones (busy_seen) by _BUSY_WAITS — and any minute
+    # ones free by then. Only then the pause: busy -> _busy_error(); every
+    # answering model out of today's quota (day_out; the rest refused or
+    # retired) -> _day_quota_error(): plain en/km "Today's free Gemini quota is
+    # used up on every model this task uses (…). Google gives it back today/
+    # tomorrow at HH:MM …", .failure_kind "day_quota" (in FIX_IN_SETTINGS: the
+    # panel offers Open Settings), also when every key rests and nothing was
+    # asked (that used to say "No AI provider … configured"). A per-minute
+    # wrapper keeps .quota_scope, so ai_failure_kind says "busy", not
+    # "no_credit" (Gemini's 429 text mentions "billing").
     # ai_unavailable(exc): no AI could answer (limit, credit, budget, offline);
     # dub passes then stop the task ("paused", resumable) instead of skipping.
     # No key for any provider: ProviderError(NO_KEY_EN, provider="no_key")
     # before any route is tried. ai_failure_kind(exc) names the cause (no_key,
-    # budget, bad_key, no_credit, busy, timeout, offline); AI_ADVICE says what
+    # budget, bad_key, no_credit, day_quota, busy, timeout, offline; an
+    # error's own .failure_kind first); AI_ADVICE says what
     # to do about each (en, km). A pool error with .plain (out of credit) is
     # raised as it is, without the "All providers failed" wrapper; the first
     # one comes first, a later provider's reason follows in brackets. The dub's
@@ -240,9 +260,30 @@ def separate_vocals(audio: str, out_dir: str, model: str = "htdemucs",
                     device: str = "auto", progress=None, cancel=None) -> tuple[str, str]
 # returns (vocals_wav, accompaniment_wav). Runs `sys.executable -m demucs.separate
 # --two-stems vocals` as subprocess with env TORCH_HOME=models_dir()/demucs,
-# streams stderr lines to LOG_BUS and parses N% progress. `-j demucs_jobs()`
-# (2026-11-20): pieces separated side by side, a quarter of the CPU threads,
-# at most 8, one per 4 GB of RAM (60 s on 32 threads: 26.5 s → 20.0 s with 8).
+# streams stderr lines to LOG_BUS and parses N% progress. Without Demucs: the
+# MDX-Net ONNX model (mdx_separator; ~6 s windows straight from the WAV, so
+# little memory at any length).
+# Demucs holds a whole file's 4 sources in memory twice (61 min: 5.2 GB; 3 h
+# 40 min: 18.6 GB for one of them — out of memory on 25/26 Nov). Since
+# 2026-11-26: separation_plan(seconds) -> (piece_s, jobs) from the memory
+# free NOW (_SEP_FIXED_GB 0.85 + _SEP_PER_S_GB 0.004/s + _SEP_PER_JOB_GB 0.7
+# per further job, _SEP_MARGIN_GB 1 left free; measured on a 310 s piece: -j 1
+# 121 s 2.09 GB, -j 3 90 s 3.42 GB, -j 7 86 s 4.03 GB); jobs capped by
+# demucs_jobs() (a quarter of the CPU threads, at most _SEP_MAX_JOBS 4).
+# Audio up to 1.2 × piece_s: _demucs_whole (one run, as before). Longer:
+# _demucs_pieces — equal pieces (≤ 1.1 × piece_s, at least 2) of the 16-bit
+# 44.1 kHz WAV (others converted first) with _PIECE_PAD_S 5 s of context either
+# side, cut by _cut_pieces into out_dir/pieces/in, _PIECES_PER_RUN 6 per
+# Demucs start (--clip-mode clamp: no level jump between pieces), outputs in
+# out_dir/pieces/<model>/pNNNN/; out of memory with jobs > 1 -> the rest of that
+# run one at a time; _join_pieces cross-fades each 10 s overlap linearly and
+# deletes each piece once in. pieces/pieces.json = _wav_signature (size + 3
+# byte samples, not the date: the dub writes original.wav again each run) +
+# model + pad + piece_s: a run that stopped (memory, cancel, app closed) goes
+# on from the finished pieces; another sound -> all again.
+# reset_separation_dir(out_dir): the dub's Prepare clears old stems but keeps
+# pieces/. Progress "Separating vocals… piece {0} of {1}: {2}%" (dyn.205),
+# "Joining the separated pieces…" (dyn.206).
 class WhisperEngine:
     def __init__(self, model_size: str = "small", device: str = "auto"): ...
     # faster_whisper, download_root=models_dir()/whisper, CUDA→CPU fallback
@@ -567,6 +608,15 @@ class DubEngine:
     # project.steps[step]["ai"]: the Dub tab shows it amber ("Paused") with
     # Open Settings. Every failed task keeps the engine's Khmer text in
     # steps[step]["note_km"] (a reopened project shows it in Khmer).
+    # Removing the original voices failed (Demucs / MDX, e.g. out of memory)
+    # with background "keep" + use_demucs (2026-11-25): prepare STOPS with
+    # separation_error(exc) (plain en/km; .fail_kind -> steps["prepare"]["why"]
+    # = "separation"). It used to go on and mix the whole original sound,
+    # voices and all, under the dub. The Dub tab's error panel then offers
+    # Try again (Continue) and Keep the original voices (RunPanel alt button
+    # -> DubProject.keep_voices = True -> prepare skips the separation with a
+    # "warn" note; invalidate_from("prepare") clears it). The series
+    # pipeline (auto_pipeline) stops that episode with the same message.
 def project_json_for(video) -> str  # its project: own folder or relinked
     def synth_text(self, project, character, text, out_wav, cancel=None) -> str
 def readiness(config, options=None) -> list[Check]   # what the pipeline needs,

@@ -344,6 +344,7 @@ class DubTab(QWidget):
         self.run_panel.show_clicked.connect(self._on_show_output)
         self.run_panel.change_clicked.connect(lambda: self._ask_output(force=True))
         self.run_panel.settings_clicked.connect(self._open_settings)
+        self.run_panel.alt_clicked.connect(self._on_keep_voices)
         self.run_panel.state_changed.connect(lambda _s: self._update_idle_hint())
         self._run_worker: FnWorker | None = None
         self._last_run: tuple | None = None       # (fn, args) to Continue
@@ -1700,7 +1701,38 @@ class DubTab(QWidget):
         tip = en if not km or km == en else f"{en}\n\n{km}"
         kind = self._failed_ai_kind()        # set: no AI could answer (a pause)
         self.run_panel.set_error(self._where(), msg, tip,
-                                 settings=kind in _FIX_IN_SETTINGS, paused=bool(kind))
+                                 settings=kind in _FIX_IN_SETTINGS, paused=bool(kind),
+                                 **self._separation_choices())
+
+    def _separation_choices(self) -> dict:
+        """Removing the original voices failed (Prepare stopped): the error
+        panel offers Try again and Keep the original voices."""
+        p = self.project
+        if (p is None or p.step_status("prepare") != "failed"
+                or p.steps["prepare"].get("why") != "separation"):
+            return {}
+        # no Change… here: four buttons pushed Cancel and the message's end
+        # out of the Khmer panel (the save place is not what went wrong)
+        return {"change": False,
+                "action": tr("dub.run.try_again", "Try again"),
+                "alt": tr("dub.run.keep_voices", "Keep the original voices"),
+                "hint": tr("dub.run.sep_hint", "Try again removes the original voices once "
+                           "more. Keep the original voices makes the dub with them left under "
+                           "the new voices. Cancel stops here.")}
+
+    def _on_keep_voices(self) -> None:
+        """Removing the original voices failed: make the dub with them left
+        under the new voices (Try again, or Redo from Prepare later, tries
+        removing them again)."""
+        p = self.project
+        if p is None or self._busy:
+            return
+        p.keep_voices = True
+        p.save()
+        self._on_continue()
+        if not self._busy:          # did not start (e.g. the save-to question was cancelled)
+            p.keep_voices = False
+            p.save()
 
     def _on_task_cancelled(self) -> None:
         self._run_ended()
@@ -1767,7 +1799,8 @@ class DubTab(QWidget):
                        or (AI_ADVICE.get(kind, AI_ADVICE[""])[1] if kind else "")
                        or tr_text(note) or note)
             self.run_panel.set_error(self._where(), msg, note if msg != note else "",
-                                     settings=kind in _FIX_IN_SETTINGS, paused=bool(kind))
+                                     settings=kind in _FIX_IN_SETTINGS, paused=bool(kind),
+                                     **self._separation_choices())
             self.run_panel.set_fraction(de.overall_progress(p))
             self.run_panel.set_path(tr("dub.run.save_to", "Save to") + f": {self._planned_output()}")
             return

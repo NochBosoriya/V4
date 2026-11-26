@@ -383,11 +383,27 @@ _PCT_RE = re.compile(r"(\d{1,3}(?:\.\d+)?)%")
 
 def _total_ram_gb() -> float:
     """The computer's memory in GB (0 = not known)."""
+    return _ram_gb()[0]
+
+
+def _avail_ram_gb() -> float:
+    """Memory free right now in GB (0 = not known)."""
+    return _ram_gb()[1]
+
+
+def _ram_gb() -> tuple[float, float]:
+    """(total, free now) memory in GB; 0 where not known."""
     if os.name != "nt":
         try:
-            return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1024 ** 3
+            page = os.sysconf("SC_PAGE_SIZE")
+            total = page * os.sysconf("SC_PHYS_PAGES") / 1024 ** 3
         except (ValueError, OSError, AttributeError):
-            return 0.0
+            return 0.0, 0.0
+        try:
+            free = page * os.sysconf("SC_AVPHYS_PAGES") / 1024 ** 3
+        except (ValueError, OSError, AttributeError):
+            free = 0.0
+        return total, free
     import ctypes
 
     class _MemStatus(ctypes.Structure):
@@ -403,23 +419,85 @@ def _total_ram_gb() -> float:
     st.dwLength = ctypes.sizeof(_MemStatus)
     try:
         if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
-            return st.ullTotalPhys / 1024 ** 3
+            return st.ullTotalPhys / 1024 ** 3, st.ullAvailPhys / 1024 ** 3
     except (OSError, AttributeError):
         pass
-    return 0.0
+    return 0.0, 0.0
+
+
+# -- voice removal (Demucs) in pieces -----------------------------------------
+# The Demucs command holds a whole file's four separated sources in memory,
+# twice over (htdemucs: 4 sources × 2 channels × float32): a 61-min video
+# wanted 5.2 GB, a 3 h 40 min one 18.6 GB just for one of them — "not enough
+# memory" on 25 and 26 Nov, on a 31 GB PC. Long audio is therefore separated
+# in pieces of about five minutes with a few seconds of overlap cross-faded at
+# each join: the memory needed is the same for any length, so a PC with about
+# 4 GB free can do a video of any length (slower on a weaker processor).
+# Measured 26 Nov (Ryzen 9 8945HX, 32 threads, PyTorch on the CPU), one
+# 310 s piece:  -j 1: 121 s, 2.09 GB   -j 3: 90 s, 3.42 GB   -j 7: 86 s, 4.03 GB
+_PIECE_S = 300.0               # seconds of audio each piece adds
+_PIECE_PAD_S = 5.0             # context either side; each join cross-fades over 2× this
+_PIECES_PER_RUN = 6            # pieces per Demucs start (the model loads once a start)
+_SEP_FIXED_GB = 0.85           # Demucs at work: the model, PyTorch
+_SEP_PER_S_GB = 0.004          # per second of audio held at once
+_SEP_PER_JOB_GB = 0.7          # each further job (-j) side by side
+_SEP_MARGIN_GB = 1.0           # left free for everything else
+_SEP_MAX_JOBS = 4              # more barely helps: 3 jobs 90 s, 7 jobs 86 s
 
 
 def demucs_jobs() -> int:
-    """How many pieces of the audio Demucs separates side by side (-j).
-    Measured on a 32-thread CPU, 60 s of drama audio: 26.5 s one at a time,
-    21.7 s with 4, 20.0 s with 8. Each piece is held in memory, so the number
-    follows the CPU (a quarter of its threads, at most 8) and the memory
-    (one per 4 GB)."""
-    jobs = max(1, min(8, (os.cpu_count() or 4) // 4))
-    ram = _total_ram_gb()
-    if ram:
-        jobs = max(1, min(jobs, int(ram // 4)))
-    return jobs
+    """The most pieces of the audio Demucs separates side by side (-j) on
+    this processor: a quarter of its threads, at most _SEP_MAX_JOBS (measured
+    on a 32-thread CPU, 310 s of drama audio: 121 s one at a time, 90 s with
+    3, 86 s with 7). separation_plan() lowers it to fit the free memory."""
+    return max(1, min(_SEP_MAX_JOBS, (os.cpu_count() or 4) // 4))
+
+
+def separation_plan(seconds: float, avail_gb: float | None = None) -> tuple[float, int]:
+    """(piece length in s, Demucs jobs) for `seconds` of audio with the memory
+    free now (avail_gb, measured when None): pieces of _PIECE_S — shorter
+    when even one would not fit — and as many jobs side by side as the free
+    memory and the processor allow."""
+    free = _avail_ram_gb() if avail_gb is None else avail_gb
+    cap = demucs_jobs()
+    if not free:                        # not known: one at a time is safe
+        return _PIECE_S, 1
+    budget = free - _SEP_MARGIN_GB
+    piece = _PIECE_S
+
+    def need(p: float) -> float:        # one job on audio this long
+        return _SEP_FIXED_GB + _SEP_PER_S_GB * (min(seconds, p) + 2 * _PIECE_PAD_S)
+
+    if budget < need(piece):
+        piece = max(60.0, (budget - _SEP_FIXED_GB) / _SEP_PER_S_GB - 2 * _PIECE_PAD_S)
+    jobs = 1 + int(max(0.0, budget - need(piece)) // _SEP_PER_JOB_GB)
+    return piece, max(1, min(cap, jobs))
+
+
+def _wav_params(path: str) -> tuple[int, int, int] | None:
+    """(frames, rate, channels) of a 16-bit PCM WAV; None for anything else."""
+    try:
+        with wave.open(path, "rb") as w:
+            if w.getsampwidth() != 2 or w.getcomptype() != "NONE":
+                return None
+            return w.getnframes(), w.getframerate(), w.getnchannels()
+    except (wave.Error, EOFError, OSError):
+        return None
+
+
+def _wav_signature(path: str) -> str:
+    """What the audio is, independent of when it was written: its size and
+    three samples of its bytes. The dub extracts original.wav again on every
+    run (new date, same bytes), and finished pieces must still count."""
+    import hashlib
+    h = hashlib.sha1()
+    size = os.path.getsize(path)
+    h.update(str(size).encode())
+    with open(path, "rb") as f:
+        for at in (0, max(0, size // 2 - 2 ** 19), max(0, size - 2 ** 20)):
+            f.seek(at)
+            h.update(f.read(2 ** 20))
+    return h.hexdigest()[:20]
 
 
 def separate_vocals(audio: str, out_dir: str, model: str = "htdemucs",
@@ -457,16 +535,63 @@ def separate_vocals(audio: str, out_dir: str, model: str = "htdemucs",
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
 
+    params = _wav_params(audio)
+    seconds = params[0] / max(1, params[1]) if params else get_duration(audio)
+    piece_s, jobs = separation_plan(seconds)
+    if seconds <= piece_s * 1.2:          # short: in one go, as always
+        return _demucs_whole(audio, out_path, model, device, jobs, env, progress, cancel)
+    src, tmp = audio, None
+    if params is None or params[1] != 44100:
+        # pieces are cut from a plain 16-bit WAV at Demucs's own rate
+        tmp = out_path / "_mix_44k.wav"
+        _run_ffmpeg(["-i", audio, "-vn", "-ac", "2", "-ar", "44100",
+                     "-acodec", "pcm_s16le", str(tmp)],
+                    cancel=cancel, status_text="Preparing audio…")
+        src = str(tmp)
+    try:
+        return _demucs_pieces(src, Path(audio).stem, out_path, model, device, piece_s,
+                              env, progress, cancel)
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _demucs_cmd(model: str, device: str, out_dir: Path, jobs: int) -> list[str]:
     cmd = [sys.executable, "-m", "demucs.separate",
-           "--two-stems", "vocals", "-n", model,
-           "-o", str(out_path)]
+           "--two-stems", "vocals", "-n", model, "-o", str(out_dir)]
     if device in ("cpu", "cuda"):
         cmd += ["-d", device]
-    jobs = demucs_jobs()
     if jobs > 1:
         cmd += ["-j", str(jobs)]
-    cmd.append(audio)
+    return cmd
 
+
+def _demucs_failed(rc: int, tail: deque) -> None:
+    """Raise what a failed Demucs run said (the last lines of its output)."""
+    joined = " | ".join(tail)
+    if "No module named" in joined:
+        raise EngineNotAvailable(
+            f"Demucs is not installed. Install it with: {pip_install('demucs')}",
+            f"កញ្ចប់ Demucs មិនទាន់បានដំឡើងទេ។ សូមដំឡើងដោយ៖ {pip_install('demucs')}",
+        )
+    raise AppError(
+        f"Vocal separation (Demucs) failed (code {rc}): {' | '.join(list(tail)[-4:])}",
+        f"ការបំបែកសំឡេង (Demucs) បរាជ័យ (កូដ {rc})។ សូមពិនិត្យកំណត់ហេតុ (log)។",
+    )
+
+
+# what PyTorch / numpy say when the computer has no memory left
+_NO_MEMORY = ("not enough memory", "defaultcpuallocator", "memoryerror",
+              "out of memory", "bad_alloc", "unable to allocate")
+
+
+def _demucs_whole(audio: str, out_path: Path, model: str, device: str, jobs: int,
+                  env: dict, progress, cancel) -> tuple[str, str]:
+    """Short audio: the whole file in one Demucs run."""
+    cmd = _demucs_cmd(model, device, out_path, jobs) + [audio]
     if progress:
         progress(0.01, "Separating vocals (Demucs)…")
 
@@ -482,27 +607,20 @@ def separate_vocals(audio: str, out_dir: str, model: str = "htdemucs",
     rc = _stream_subprocess(cmd, label="demucs", env=env, cancel=cancel,
                             on_line=on_line, tail=tail)
     if rc != 0:
-        joined = " | ".join(tail)
-        if "No module named" in joined:
-            raise EngineNotAvailable(
-                f"Demucs is not installed. Install it with: {pip_install('demucs')}",
-                f"កញ្ចប់ Demucs មិនទាន់បានដំឡើងទេ។ សូមដំឡើងដោយ៖ {pip_install('demucs')}",
-            )
-        raise AppError(
-            f"Vocal separation (Demucs) failed (code {rc}): {' | '.join(list(tail)[-4:])}",
-            f"ការបំបែកសំឡេង (Demucs) បរាជ័យ (កូដ {rc})។ សូមពិនិត្យកំណត់ហេតុ (log)។",
-        )
+        _demucs_failed(rc, tail)
 
     stem = Path(audio).stem
     base = out_path / model / stem
     vocals = base / "vocals.wav"
     accomp = base / "no_vocals.wav"
     if not (vocals.exists() and accomp.exists()):
-        # Fall back to a recursive search (demucs versions differ slightly).
-        found_v = sorted(out_path.rglob("vocals.wav"),
-                         key=lambda p: p.stat().st_mtime, reverse=True)
-        found_a = sorted(out_path.rglob("no_vocals.wav"),
-                         key=lambda p: p.stat().st_mtime, reverse=True)
+        # Fall back to a recursive search (demucs versions differ slightly);
+        # never a piece of a long file's separation
+        def newest(name: str) -> list[Path]:
+            return sorted((f for f in out_path.rglob(name) if "pieces" not in f.parts),
+                          key=lambda f: f.stat().st_mtime, reverse=True)
+
+        found_v, found_a = newest("vocals.wav"), newest("no_vocals.wav")
         if found_v and found_a:
             vocals, accomp = found_v[0], found_a[0]
         else:
@@ -513,6 +631,227 @@ def separate_vocals(audio: str, out_dir: str, model: str = "htdemucs",
     if progress:
         progress(1.0, "Vocals separated")
     return str(vocals), str(accomp)
+
+
+def reset_separation_dir(out_dir: str) -> None:
+    """Before separating again into `out_dir`: the stems of an earlier run
+    go; pieces finished by a run that stopped half way (out of memory, the
+    app closed) stay — separate_vocals goes on from them."""
+    d = Path(out_dir)
+    if not d.is_dir():
+        return
+    for f in d.iterdir():
+        if f.name == "pieces":
+            continue
+        if f.is_dir():
+            shutil.rmtree(f, ignore_errors=True)
+        else:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+
+
+def _demucs_pieces(audio: str, stem: str, out_path: Path, model: str, device: str,
+                   piece_s: float, env: dict, progress, cancel) -> tuple[str, str]:
+    """Long audio (a 16-bit 44.1 kHz WAV): separated in pieces of about
+    `piece_s`, each with _PIECE_PAD_S of context either side, joined with a
+    cross-fade over the overlaps. Finished pieces are kept under
+    out_path/pieces until the join, so a run that stops half way (out of
+    memory, cancelled, the app closed) goes on from them the next time."""
+    n, rate, _ch = _wav_params(audio) or (0, 44100, 2)
+    if n <= 0:
+        raise AppError(f"No audio to separate in {audio}",
+                       f"គ្មានសំឡេងសម្រាប់បំបែកក្នុង {audio} ទេ")
+    pieces = out_path / "pieces"
+    want = {"sig": _wav_signature(audio), "model": model, "pad_s": _PIECE_PAD_S}
+    manifest = pieces / "pieces.json"
+    try:
+        old = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        old = None
+    if (isinstance(old, dict) and all(old.get(k) == v for k, v in want.items())
+            and float(old.get("piece_s") or 0) > 0):
+        piece_s = float(old["piece_s"])       # the layout of the pieces made before
+    else:
+        shutil.rmtree(pieces, ignore_errors=True)
+    pieces.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(json.dumps(dict(want, piece_s=piece_s)), encoding="utf-8")
+
+    # pieces of equal length, a tenth over the plan at most (it fitted one
+    # of piece_s into the free memory, with _SEP_MARGIN_GB to spare)
+    count = max(2, int(np.ceil(n / (piece_s * rate * 1.1))))
+    core = -(-n // count)
+    pad = int(round(_PIECE_PAD_S * rate))
+    spans = [(max(0, i * core - pad), min(n, (i + 1) * core + pad)) for i in range(count)]
+    names = [f"p{i:04d}" for i in range(count)]
+    weights = [b - a for a, b in spans]
+    total_w = float(sum(weights)) or 1.0
+
+    def outputs(i: int) -> tuple[Path, Path]:
+        d = pieces / model / names[i]
+        return d / "vocals.wav", d / "no_vocals.wav"
+
+    def finished(i: int) -> bool:
+        for f in outputs(i):
+            prm = _wav_params(str(f))
+            if prm is None or abs(prm[0] - weights[i]) > 2:
+                return False
+        return True
+
+    todo = [i for i in range(count) if not finished(i)]
+    LOG_BUS.publish(f"[separate] {n / rate / 60:.0f} min of audio: voices removed in "
+                    f"{count} pieces of about {core / rate / 60:.1f} min")
+    if len(todo) < count:
+        msg = (f"{count - len(todo)} of {count} pieces were separated before — "
+               f"going on from piece {todo[0] + 1 if todo else count}")
+        log.info("voice separation: %s", msg)
+        LOG_BUS.publish(f"[separate] {msg}")
+    state = {"cur": -1, "base": 0.0}
+
+    def show(frac_of_cur: float) -> None:
+        if progress is None:
+            return
+        cur = state["cur"]
+        got = state["base"] + (weights[cur] * frac_of_cur if cur >= 0 else 0.0)
+        progress(0.01 + 0.95 * min(1.0, got / total_w),
+                 f"Separating vocals… piece {max(0, cur) + 1} of {count}: "
+                 f"{100 * frac_of_cur:.0f}%")
+
+    def on_line(line: str) -> None:
+        m = re.search(r"Separating track .*?\bp(\d{4})\.wav", line)
+        if m:
+            if state["cur"] >= 0:          # the piece before is done
+                state["base"] += weights[state["cur"]]
+            state["cur"] = int(m.group(1))
+            show(0.0)
+            return
+        m = _PCT_RE.search(line)
+        if m and state["cur"] >= 0:
+            show(min(100.0, float(m.group(1))) / 100.0)
+
+    if progress:
+        progress(0.01, "Separating vocals (Demucs)…")
+    in_dir = pieces / "in"
+    for b0 in range(0, len(todo), _PIECES_PER_RUN):
+        batch = todo[b0:b0 + _PIECES_PER_RUN]
+        alone = False                     # after running out of memory: one job
+        while batch:
+            _check_cancel(cancel)
+            jobs = 1 if alone else separation_plan(piece_s)[1]
+            ins = _cut_pieces(audio, in_dir, [(names[i], spans[i]) for i in batch])
+            tail: deque = deque(maxlen=15)
+            # progress: what is finished, then this run's pieces as they go
+            state["cur"] = -1
+            state["base"] = float(sum(weights[i] for i in range(count)
+                                      if i not in batch and finished(i)))
+            try:
+                rc = _stream_subprocess(
+                    _demucs_cmd(model, device, pieces, jobs)
+                    + ["--clip-mode", "clamp"] + [str(f) for f in ins],
+                    label="demucs", env=env, cancel=cancel, on_line=on_line, tail=tail)
+            finally:
+                for f in ins:
+                    try:
+                        f.unlink()
+                    except OSError:
+                        pass
+            left = [i for i in batch if not finished(i)]
+            if rc == 0 and not left:
+                break
+            said = " | ".join(tail).lower()
+            if rc != 0 and not alone and jobs > 1 and any(m in said for m in _NO_MEMORY):
+                msg = (f"out of memory with {jobs} jobs side by side — the other "
+                       f"{len(left)} piece(s) one at a time")
+                log.warning("voice separation: %s", msg)
+                LOG_BUS.publish(f"[separate] {msg}")
+                alone, batch = True, left
+                continue
+            if rc != 0:
+                _demucs_failed(rc, tail)
+            raise AppError(
+                "Demucs finished but the output files were not found",
+                "Demucs បានបញ្ចប់ ប៉ុន្តែរកមិនឃើញឯកសារលទ្ធផលទេ",
+            )
+    shutil.rmtree(in_dir, ignore_errors=True)
+
+    if progress:
+        progress(0.97, "Joining the separated pieces…")
+    final = out_path / model / stem
+    final.mkdir(parents=True, exist_ok=True)
+    made = []
+    for k, name in enumerate(("vocals", "no_vocals")):
+        dst = final / f"{name}.wav"
+        _join_pieces([outputs(i)[k] for i in range(count)], spans, dst, cancel)
+        made.append(str(dst))
+    shutil.rmtree(pieces, ignore_errors=True)
+    if progress:
+        progress(1.0, "Vocals separated")
+    return made[0], made[1]
+
+
+def _cut_pieces(audio: str, in_dir: Path,
+                items: list[tuple[str, tuple[int, int]]]) -> list[Path]:
+    """Write frames [a, b) of `audio` (16-bit WAV) as in_dir/<name>.wav."""
+    in_dir.mkdir(parents=True, exist_ok=True)
+    made = []
+    with wave.open(audio, "rb") as r:
+        for name, (a, b) in items:
+            path = in_dir / f"{name}.wav"
+            r.setpos(a)
+            with wave.open(str(path), "wb") as w:
+                w.setnchannels(r.getnchannels())
+                w.setsampwidth(2)
+                w.setframerate(r.getframerate())
+                left = b - a
+                while left > 0:           # a minute at a time: little memory
+                    k = min(left, r.getframerate() * 60)
+                    w.writeframes(r.readframes(k))
+                    left -= k
+            made.append(path)
+    return made
+
+
+def _join_pieces(paths: list[Path], spans: list[tuple[int, int]], dst: Path,
+                 cancel: threading.Event | None = None) -> None:
+    """One WAV from the separated pieces: each overlap is cross-faded
+    linearly (the two pieces hold the same sound there); a piece's file is
+    deleted once it is in (the disk then holds each stem only once)."""
+    with wave.open(str(dst), "wb") as w:
+        tail = None
+        for i, path in enumerate(paths):
+            _check_cancel(cancel)
+            a, b = spans[i]
+            with wave.open(str(path), "rb") as r:
+                if i == 0:
+                    w.setnchannels(r.getnchannels())
+                    w.setsampwidth(2)
+                    w.setframerate(r.getframerate())
+                ch = r.getnchannels()
+                y = (np.frombuffer(r.readframes(r.getnframes()), dtype="<i2")
+                     .reshape(-1, ch).astype(np.float32))
+            want = b - a
+            if len(y) != want:            # not expected: keep the timing exact
+                log.warning("separated piece %s: %d frames, %d expected", path.name,
+                            len(y), want)
+                y = (y[:want] if len(y) > want
+                     else np.vstack([y, np.zeros((want - len(y), y.shape[1]), np.float32)]))
+            ov = spans[i - 1][1] - a if i > 0 else 0
+            nxt = spans[i + 1][0] - a if i + 1 < len(paths) else want
+            if ov > 0 and tail is not None:
+                ramp = ((np.arange(ov, dtype=np.float32) + 0.5) / ov)[:, None]
+                _write_i16(w, tail[:ov] * (1.0 - ramp) + y[:ov] * ramp)
+            _write_i16(w, y[max(0, ov):nxt])
+            tail = y[nxt:].copy() if i + 1 < len(paths) else None
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def _write_i16(w: wave.Wave_write, x: np.ndarray) -> None:
+    if len(x):
+        w.writeframes(np.clip(np.rint(x), -32768, 32767).astype("<i2").tobytes())
 
 
 _STEMS_KEEP = 6          # separated videos kept in the cache

@@ -475,6 +475,14 @@ AI_ADVICE: dict[str, tuple[str, str]] = {
                   "Settings → Per-feature routing.",
                   "គណនី AI អស់ទឹកប្រាក់ ឬអស់កូតាហើយ។ សូមបញ្ចូលទឹកប្រាក់នៅគេហទំព័ររបស់អ្នកផ្ដល់សេវា "
                   "ឬជ្រើសអ្នកផ្ដល់សេវាផ្សេង (ដែលមាន key) នៅ ការកំណត់ → ការកំណត់ AI តាមមុខងារ។"),
+    "day_quota": ("Today's free AI quota is used up on the models this task uses. Google "
+                  "gives it back at midnight in California (15:00 in Cambodia): continue "
+                  "then, or turn on billing, or pick other models in Settings → "
+                  "Per-feature routing.",
+                  "កូតា AI ឥតគិតថ្លៃប្រចាំថ្ងៃបានប្រើអស់ហើយ លើម៉ូដែលដែលកិច្ចការនេះប្រើ។ "
+                  "Google ផ្ដល់កូតាវិញនៅពាក់កណ្ដាលអធ្រាត្រនៅរដ្ឋកាលីហ្វ័រញ៉ា (ម៉ោង 15:00 "
+                  "នៅកម្ពុជា)៖ សូមបន្តនៅពេលនោះ ឬបើកការបង់ប្រាក់ (billing) "
+                  "ឬជ្រើសម៉ូដែលផ្សេងនៅ ការកំណត់ → ការកំណត់ AI តាមមុខងារ។"),
     "busy": ("The AI service is busy or its rate limit is reached for now. "
              "Wait a few minutes, or add another key in Settings → AI Providers.",
              "សេវា AI រវល់ ឬដល់ដែនកំណត់ល្បឿនសម្រាប់ពេលនេះ។ សូមរង់ចាំពីរបីនាទី "
@@ -508,16 +516,85 @@ def _busy_error(provider: str, waited: float) -> ProviderError:
     return err
 
 
+def quota_reset_local(now: float | None = None):
+    """When Google gives the Gemini API's daily quotas back: midnight Pacific
+    time (Google's rule), as a local, timezone-aware datetime — 15:00 in
+    Cambodia. The user's logs agree: every key out of today's quota at 14:49
+    on 26 Nov, answers again from 15:06."""
+    from datetime import datetime, timedelta, timezone
+    try:
+        from zoneinfo import ZoneInfo
+        pacific = ZoneInfo("America/Los_Angeles")
+    except Exception:                       # no time zone data: standard time
+        pacific = timezone(timedelta(hours=-8))
+    t = datetime.fromtimestamp(time.time() if now is None else now, tz=pacific)
+    nxt = (t + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return nxt.astimezone()
+
+
+def _day_rest_s(now: float | None = None) -> float:
+    """Seconds until a Gemini key that used up today's quota on a model can
+    answer again (a minute after the reset: clocks differ a little)."""
+    t = time.time() if now is None else now
+    return max(60.0, quota_reset_local(t).timestamp() - t + 60.0)
+
+
+def _day_quota_error(provider: str, models: list[str],
+                     now: float | None = None) -> ProviderError:
+    """Every model the task may use has had today's free quota used up (every
+    key): say so, when it comes back, and what helps — instead of "out of
+    credit". More keys only help when they come from other Google projects:
+    Google counts the quota per project (26 Nov: 26 keys reached their
+    per-minute limit within 15 s, each after one request — one shared quota)."""
+    from datetime import datetime, timedelta
+    t = time.time() if now is None else now
+    reset = quota_reset_local(t)
+    today = datetime.fromtimestamp(t).astimezone().date()
+    hhmm = reset.strftime("%H:%M")
+    if reset.date() == today:
+        when_en, when_km = f"today at {hhmm}", f"ថ្ងៃនេះ ម៉ោង {hhmm}"
+    elif reset.date() == today + timedelta(days=1):
+        when_en, when_km = f"tomorrow at {hhmm}", f"ថ្ងៃស្អែក ម៉ោង {hhmm}"
+    else:
+        day = reset.strftime("%d/%m")
+        when_en, when_km = f"on {day} at {hhmm}", f"ថ្ងៃទី {day} ម៉ោង {hhmm}"
+    name = PROVIDER_NAMES.get(provider, provider)
+    names = ", ".join(models)
+    err = ProviderError(
+        en=(f"Today's free {name} quota is used up on every model this task uses ({names}). "
+            f"Google gives it back {when_en} (midnight in California): continue then. "
+            f"Sooner: turn on billing for your keys' Google project, or pick other models in "
+            f"Settings → Per-feature routing. More keys from the same Google project do not "
+            f"add quota: Google counts it per project."),
+        km=(f"កូតាឥតគិតថ្លៃប្រចាំថ្ងៃរបស់ {name} បានប្រើអស់ហើយ លើម៉ូដែលទាំងអស់ដែលកិច្ចការនេះប្រើ "
+            f"({names})។ Google ផ្ដល់កូតាវិញ {when_km} (ពាក់កណ្ដាលអធ្រាត្រនៅរដ្ឋកាលីហ្វ័រញ៉ា)៖ "
+            f"សូមបន្តនៅពេលនោះ។ បើចង់បានលឿនជាងនេះ៖ សូមបើកការបង់ប្រាក់ (billing) សម្រាប់គម្រោង "
+            f"Google នៃ key របស់អ្នក ឬជ្រើសម៉ូដែលផ្សេងនៅ ការកំណត់ → ការកំណត់ AI តាមមុខងារ។ "
+            f"key បន្ថែមពីគម្រោង Google ដដែលមិនបន្ថែមកូតាទេ៖ Google រាប់កូតាតាមគម្រោង។"),
+        provider=provider, status_code=429, retryable=False)
+    err.plain = True
+    err.failure_kind = "day_quota"
+    err.quota_scope = "day"
+    return err
+
+
 def ai_failure_kind(exc: BaseException) -> str:
     """Why no AI could answer, for advice the user can act on: "no_key",
     "budget" (the app's own monthly limit), "bad_key", "no_credit",
-    "busy" (rate limit / server busy), "timeout", "offline", or "" (other)."""
+    "day_quota" (today's free quota used up), "busy" (rate limit / server
+    busy), "timeout", "offline", or "" (other)."""
     if not isinstance(exc, ProviderError):
         return ""
+    if getattr(exc, "failure_kind", ""):
+        return exc.failure_kind
     if exc.provider in ("no_key", "budget"):
         return exc.provider
     code = exc.status_code
     low = (exc.en or "").lower()
+    if code == 429 and getattr(exc, "quota_scope", "") == "minute":
+        # Gemini's per-minute limit: its text says "check your plan and
+        # billing details", which is not a matter of credit
+        return "busy"
     if code in (401, 403) or any(w in low for w in (
             "invalid", "unauthori", "incorrect api key", "api key not valid")):
         return "bad_key"
@@ -1024,6 +1101,17 @@ class AIEngine:
         # unless every target is: then trying them beats failing at once
         now = time.time()
         targets = [t for t in attempts if self._blocked_models.get(t, 0.0) <= now] or attempts
+        # Skipped because they were overloaded or silent a few minutes ago:
+        # when nothing else answers they are asked after all. Three real dub
+        # pauses (25/26 Nov) said "out of credit" while the route's other
+        # models were only busy or at their per-minute limit — the last
+        # model had used up its day, and the task stopped there.
+        held_back = [t for t in attempts if t not in targets
+                     and self._block_kind.get(t) in ("busy", "timeout")]
+        # every key used up today's quota on these (for the pause's words)
+        day_out: list[tuple[str, str]] = []
+        busy_seen: list[tuple[str, str]] = []      # overloaded: waited out, then asked again
+        minute_seen: dict[tuple[str, str], float] = {}   # every key at its per-minute limit: free at
         busy_round = 0
         busy_err: ProviderError | None = None      # this round's overload, if any
         while True:
@@ -1072,8 +1160,8 @@ class AIEngine:
                             later = next((t for t in targets[ti + 1:]
                                           if pool.has_usable(t[0])), None)
                             minute = [r[0] for r in rests if r[1] == "minute"]
-                            if minute and later is None and waited + (min(minute) - now) \
-                                    <= _MAX_KEY_WAIT_S:
+                            if minute and later is None and not held_back \
+                                    and waited + (min(minute) - now) <= _MAX_KEY_WAIT_S:
                                 # every key at its per-minute limit, nothing
                                 # else to ask: wait for the first one
                                 pause = max(0.0, min(minute) - now) + 0.1   # timers wake early
@@ -1086,9 +1174,17 @@ class AIEngine:
                                 waited += pause
                                 tried_keys.clear()
                                 continue
-                            if not minute:
-                                # every key used up the day's quota on it
-                                self._blocked_models[(prov, mdl)] = now + _KEY_REST_DAY_S
+                            if minute:
+                                # free again within a minute: asked again if
+                                # the models after it cannot answer either
+                                minute_seen[(prov, mdl)] = min(minute)
+                            elif (prov, mdl) not in day_out:
+                                # every key used up the day's quota on it. Not
+                                # blocked as a model: each key rests on its
+                                # own (skipped without a request), and a key
+                                # added later — another Google project — is
+                                # tried on it at once
+                                day_out.append((prov, mdl))
                             msg = (f"{prov} model '{mdl}': "
                                    + ("every key is at its per-minute limit"
                                       if minute else
@@ -1126,6 +1222,7 @@ class AIEngine:
                                 continue
                             # skip it on the next calls too while it hangs
                             self._blocked_models[(prov, mdl)] = time.time() + _TIMEOUT_BLOCK_S
+                            self._block_kind[(prov, mdl)] = "timeout"
                             msg = (f"{prov}/{mdl} did not answer within {after} s — "
                                    + (f"trying {later[0]}/{later[1]}"
                                       if later is not None else "giving up; try again later or "
@@ -1145,6 +1242,7 @@ class AIEngine:
                             # overloaded for every key alike: the next model now,
                             # and the next requests skip this one for a while
                             self._blocked_models[(prov, mdl)] = time.time() + _BUSY_BLOCK_S
+                            self._block_kind[(prov, mdl)] = "busy"
                             msg = (f"{prov}/{mdl} is overloaded (high demand) — trying "
                                    f"{later[0]}/{later[1]}")
                             log.warning(msg)
@@ -1152,11 +1250,14 @@ class AIEngine:
                             break
                         if kind == "key_quota":
                             wait_s = float(getattr(exc, "retry_after", 0) or 0)
-                            minute = (getattr(exc, "quota_scope", "") != "day"
-                                      and 0 < wait_s <= 65)
+                            scope = getattr(exc, "quota_scope", "")
+                            minute = scope != "day" and 0 < wait_s <= 65
+                            # a day's quota comes back at Google's reset (midnight
+                            # Pacific): not asked again before it; unclear: an hour
+                            rest_s = (wait_s + 1 if minute else
+                                      _day_rest_s() if scope == "day" else _KEY_REST_DAY_S)
                             self._key_rest[(prov, key, mdl)] = (
-                                time.time() + (wait_s + 1 if minute else _KEY_REST_DAY_S),
-                                "minute" if minute else "day")
+                                time.time() + rest_s, "minute" if minute else "day")
                             log.info("%s key %s: %s quota used up on %s — the next key",
                                      prov, _mask_key(key), "per-minute" if minute else "daily",
                                      mdl)
@@ -1164,6 +1265,7 @@ class AIEngine:
                         if kind:
                             # retired or out of quota: other keys won't help
                             self._blocked_models[(prov, mdl)] = time.time() + _MODEL_BLOCK_S
+                            self._block_kind[(prov, mdl)] = kind
                             msg = (f"{prov} model '{mdl}' is "
                                    + ("retired / not available" if kind == "retired"
                                       else "out of quota")
@@ -1209,12 +1311,52 @@ class AIEngine:
                         LOG_BUS.publish(f"[ai] answered by fallback {prov}/{mdl}")
                     return ChatResult(text=text, in_tokens=in_t, out_tokens=out_t,
                                       provider=prov, model=mdl)
-            if busy_now and busy_round < len(_BUSY_WAITS):
+            # nothing answered this round
+            for t in busy_now:
+                if t not in busy_seen:
+                    busy_seen.append(t)
+            if held_back:
+                # the models skipped at the start (overloaded or silent a few
+                # minutes ago) are what is left: asked now, before any wait
+                for t in held_back:
+                    self._blocked_models.pop(t, None)
+                msg = ("nothing else answered — asking "
+                       + ", ".join(f"{p}/{m}" for p, m in held_back) + " again")
+                log.info(msg)
+                LOG_BUS.publish(f"[ai] {msg}")
+                targets, held_back = held_back, []
+                continue
+            now = time.time()
+            soon = min(minute_seen.values()) if minute_seen else None
+            next_busy = (_BUSY_WAITS[busy_round]
+                         if busy_seen and busy_round < len(_BUSY_WAITS) else None)
+            if (soon is not None and waited + max(0.0, soon - now) <= _MAX_KEY_WAIT_S
+                    and (next_busy is None or soon - now < next_busy)):
+                # every key of a model at its per-minute limit, nothing else
+                # answered: it is free again within the minute — wait for it
+                # instead of pausing the task
+                pause = max(0.0, soon - now) + 0.1        # timers wake early
+                names = ", ".join(f"{p}/{m}" for p, m in minute_seen)
+                msg = (f"{names}: every key is at its per-minute limit and nothing else "
+                       f"answered — waiting {pause:.0f} s")
+                log.info(msg)
+                LOG_BUS.publish(f"[ai] {msg}")
+                if waiter.wait(pause):
+                    raise CancelledError("operation cancelled")
+                waited += pause
+                now = time.time()
+                ready = {t for t, u in minute_seen.items() if u <= now + 0.5}
+                for t in ready:
+                    minute_seen.pop(t)
+                targets = [t for t in attempts if t in ready]
+                continue
+            if next_busy is not None:
                 # overloaded, and nothing else the route names could answer:
-                # wait, then the same model(s) again
-                wait = _BUSY_WAITS[busy_round]
+                # wait, then the same model(s) again — and any whose
+                # per-minute limit has passed by then
+                wait = next_busy
                 busy_round += 1
-                names = ", ".join(f"{p}/{m}" for p, m in busy_now)
+                names = ", ".join(f"{p}/{m}" for p, m in busy_seen)
                 msg = (f"{names} overloaded (high demand) — waiting {wait:.0f} s, then "
                        f"trying again ({busy_round}/{len(_BUSY_WAITS)})")
                 log.warning(msg)
@@ -1222,15 +1364,41 @@ class AIEngine:
                 if waiter.wait(wait):
                     raise CancelledError("operation cancelled")
                 busy_waited += wait
-                for t in busy_now:
+                now = time.time()
+                again = set(busy_seen) | {t for t, u in minute_seen.items() if u <= now + 0.5}
+                for t in again:
                     self._blocked_models.pop(t, None)
-                targets = busy_now
+                    minute_seen.pop(t, None)
+                targets = [t for t in attempts if t in again]
+                busy_seen = []          # this round's overloads fill it again
                 continue
             break
 
+        if first_plain is None:
+            if busy_seen and last_error is not None:
+                raise _busy_error(busy_err.provider if busy_err is not None
+                                  else busy_seen[0][0], busy_waited)
+            if (day_out and not minute_seen
+                    and (last_error is None        # every key resting: nothing asked
+                         or getattr(last_error, "quota_scope", "") == "day"
+                         or _is_request_error(last_error)
+                         or getattr(last_error, "model_problem", "") == "retired")):
+                # what could answer has used up today's quota (the rest
+                # refused the request or is retired): say that, and when it
+                # comes back — not "out of credit"
+                prov0 = day_out[0][0]
+                raise _day_quota_error(prov0, [m for p, m in day_out if p == prov0])
+            if last_error is None and minute_seen:
+                # every key still resting from its per-minute limit, the
+                # wait allowance used: nothing was asked
+                names = ", ".join(f"{p}/{m}" for p, m in minute_seen)
+                err = ProviderError(
+                    en=f"Every key is at its per-minute limit on {names}.",
+                    km=f"key ទាំងអស់ដល់ដែនកំណត់ក្នុងមួយនាទីលើ {names}។",
+                    provider=next(iter(minute_seen))[0], status_code=429, retryable=True)
+                err.quota_scope = "minute"
+                raise err
         if last_error is not None:
-            if busy_err is not None and first_plain is None:
-                raise _busy_error(busy_err.provider or busy_now[0][0], busy_waited)
             if first_plain is not None:
                 # it already says what happened and what to do ("Your
                 # OpenRouter account is out of credit…"): no technical
@@ -1245,12 +1413,15 @@ class AIEngine:
                                     status_code=first_plain.status_code, retryable=False)
                 err.plain = True
                 raise err
-            raise ProviderError(
+            err = ProviderError(
                 en=f"All providers failed. Last error: {last_error.en}",
                 km=f"អ្នកផ្តល់សេវាទាំងអស់បរាជ័យ។ កំហុសចុងក្រោយ៖ {last_error.km}",
                 provider=last_error.provider,
                 status_code=last_error.status_code, retryable=False,
             )
+            # a per-minute limit is "busy", not "out of credit" (ai_failure_kind)
+            err.quota_scope = getattr(last_error, "quota_scope", "")
+            raise err
         raise ProviderError(
             en="No AI provider or usable API key is configured.",
             km="មិនទាន់មានអ្នកផ្តល់សេវា AI ឬសោ API ដែលអាចប្រើបានទេ។ សូមបន្ថែមសោនៅក្នុងផ្ទាំងការកំណត់។",
@@ -1258,6 +1429,10 @@ class AIEngine:
         )
 
     _blocked_models: dict = {}
+    # why a model is in _blocked_models: "busy" | "timeout" (asked again when
+    # nothing else answers), "retired". A model whose keys all used up
+    # today's quota is not blocked: each key rests on its own (_key_rest)
+    _block_kind: dict = {}
     # (provider, key, model) -> (until, "minute" | "day"): a key's own quota
     # on a model is used up; shared by every engine (parallel dub batches)
     _key_rest: dict = {}
@@ -2424,6 +2599,127 @@ if __name__ == "__main__":
           r.text == "solo on m1" and 1.0 <= time.monotonic() - t0 < 5)
     _MAX_KEY_WAIT_S = 0
     AIEngine._key_rest.clear()
+    cfg.close()
+
+    print("busy or per-minute models are asked again before a pause (25/26 Nov):")
+    cfg = ConfigManager(pathlib.Path(tempfile.mkdtemp()) / "t8.db")
+    cfg.set_route("translate_draft", Route(provider="gemini", model="lite",
+                                           fallback_provider="gemini", fallback_model="lite31"))
+    cfg.set("provider.gemini.fallback_models", ["flash"])
+    cfg.add_keys("gemini", ["dk-A", "dk-B"])
+    eng = AIEngine(cfg)
+    eng._dispatch_chat = quota
+    for k in ("dk-A", "dk-B"):
+        limits[(k, "flash")] = ("day", 40000.0)
+
+    def fresh():
+        AIEngine._blocked_models.clear()
+        AIEngine._block_kind.clear()
+        AIEngine._key_rest.clear()
+        asked.clear()
+
+    # 16:23 on 25 Nov: another dub batch had left "lite" and "lite31" for a
+    # few minutes (overloaded), only "flash" was asked — out of today's quota
+    fresh()
+    for m in ("lite", "lite31"):
+        AIEngine._blocked_models[("gemini", m)] = time.time() + _BUSY_BLOCK_S
+        AIEngine._block_kind[("gemini", m)] = "busy"
+    r = eng.chat(feature="translate_draft", messages=msg)
+    check("the models skipped while busy are asked when the last one is out of today's "
+          "quota: the task goes on (it paused with 'out of credit')",
+          r.text.endswith("on lite") and [m for _k, m in asked][:2] == ["flash", "flash"])
+    # 07:42 on 26 Nov: "lite" at its per-minute limit on every key, "flash"
+    # out of today's quota: wait the few seconds for "lite"
+    fresh()
+    for k in ("dk-A", "dk-B"):
+        limits[(k, "lite")] = ("minute", 0.3)
+        limits[(k, "lite31")] = ("minute", 0.3)
+    _MAX_KEY_WAIT_S = 90                       # waits for real (~1.4 s)
+    t0 = time.monotonic()
+    r = eng.chat(feature="translate_draft", messages=msg)
+    check("every key at its per-minute limit, the next model out of today's quota: "
+          "waited out (about a second here), then it answers",
+          r.text.endswith(("on lite", "on lite31")) and 1.0 <= time.monotonic() - t0 < 8)
+    _MAX_KEY_WAIT_S = 0
+    # every model out of today's quota: said plainly, with when it comes back
+    fresh()
+    for k in ("dk-A", "dk-B"):
+        for m in ("lite", "lite31"):
+            limits[(k, m)] = ("day", 40000.0)
+    try:
+        eng.chat(feature="translate_draft", messages=msg)
+        day = None
+    except ProviderError as exc:
+        day = exc
+    reset = quota_reset_local()
+    check("every model out of today's quota: the pause says so, names the models and the "
+          "time it comes back (not 'out of credit')",
+          day is not None and getattr(day, "plain", False)
+          and ai_failure_kind(day) == "day_quota"
+          and day.en.startswith("Today's free Gemini quota is used up")
+          and "lite, lite31, flash" in day.en and reset.strftime("%H:%M") in day.en
+          and reset.strftime("%H:%M") in day.km and "credit" not in day.en.lower()
+          and "per project" in day.en and "កូតា" in day.km)
+    rest = AIEngine._key_rest.get(("gemini", "dk-A", "lite"))
+    check("…a key out of today's quota rests until Google's reset (not just an hour)",
+          rest is not None and rest[1] == "day"
+          and abs(rest[0] - (reset.timestamp() + 60)) < 5)
+    asked.clear()
+    try:
+        eng.chat(feature="translate_draft", messages=msg)
+        again = None
+    except ProviderError as exc:
+        again = exc
+    check("…the next request does not ask the used-up keys again, and says the same",
+          not asked and again is not None and ai_failure_kind(again) == "day_quota")
+    # still at the per-minute limit after every wait: "busy", not "credit"
+    fresh()
+    limits.clear()
+    for k in ("dk-A", "dk-B"):
+        for m in ("lite", "lite31", "flash"):
+            limits[(k, m)] = ("minute", 30.0)
+    try:
+        eng.chat(feature="translate_draft", messages=msg)
+        mn = None
+    except ProviderError as exc:
+        mn = exc
+    check("still at the per-minute limit when the wait allowance is used: 'busy', "
+          "not 'out of credit'",
+          mn is not None and ai_failure_kind(mn) == "busy")
+    from datetime import datetime, timezone
+    for ts in (datetime(2026, 11, 26, 7, 48, tzinfo=timezone.utc).timestamp(),   # 14:48 here
+               datetime(2026, 7, 1, 12, 0, tzinfo=timezone.utc).timestamp()):   # summer time
+        rs = quota_reset_local(ts)
+        try:
+            from zoneinfo import ZoneInfo
+            pac = rs.astimezone(ZoneInfo("America/Los_Angeles"))
+            ok = (pac.hour, pac.minute) == (0, 0)
+        except Exception:
+            ok = True
+        check(f"Google's daily reset from {datetime.fromtimestamp(ts, timezone.utc):%d %b %H:%M} "
+              f"UTC: {rs:%d %b %H:%M} here (midnight in California)",
+              ok and 0 < rs.timestamp() - ts <= 86400)
+    check("26 Nov 07:48 UTC (14:48 in Cambodia): back at 08:00 UTC (15:00 in Cambodia)",
+          quota_reset_local(datetime(2026, 11, 26, 7, 48, tzinfo=timezone.utc).timestamp())
+          .astimezone(timezone.utc).hour == 8)
+    # every key out of today's quota, then a key added (another Google project)
+    fresh()
+    limits.clear()
+    for k in ("dk-A", "dk-B"):
+        for m in ("lite", "lite31", "flash"):
+            limits[(k, m)] = ("day", 40000.0)
+    try:
+        eng.chat(feature="translate_draft", messages=msg)
+    except ProviderError:
+        pass
+    cfg.add_keys("gemini", ["dk-new"])
+    asked.clear()
+    r = eng.chat(feature="translate_draft", messages=msg)
+    check("…a key added later the same day is tried on the route's first model at once "
+          "(the model is not blocked until the reset)",
+          r.text == "dk-new on lite" and asked == [("dk-new", "lite")])
+    limits.clear()
+    fresh()
     cfg.close()
 
     print("no key / why no AI answered:")

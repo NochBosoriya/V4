@@ -66,8 +66,9 @@ _STATE_ICONS = {           # the round icon at the panel's left, per state (or l
 }
 
 # why no AI answered (ai_engine.ai_failure_kind) when the fix is in Settings:
-# the panel then gets an "Open Settings" button
-FIX_IN_SETTINGS = ("no_key", "bad_key", "no_credit", "budget")
+# the panel then gets an "Open Settings" button ("day_quota": today's free
+# quota used up — other models can be picked in Per-feature routing)
+FIX_IN_SETTINGS = ("no_key", "bad_key", "no_credit", "budget", "day_quota")
 
 
 def no_ai_key(config) -> bool:
@@ -126,6 +127,7 @@ class RunPanel(QFrame):
     show_clicked = Signal()
     change_clicked = Signal()        # choose another save location
     settings_clicked = Signal()      # open Settings (no AI key / key refused)
+    alt_clicked = Signal()           # an error's other way on (set_error(alt=…))
     state_changed = Signal(str)      # "" when reset (the panel hides)
 
     def __init__(self, parent: QWidget | None = None):
@@ -175,6 +177,8 @@ class RunPanel(QFrame):
         self.show_btn.clicked.connect(self.show_clicked)
         self.settings_btn = QPushButton(tr("dub.run.open_settings", "Open Settings"))
         self.settings_btn.clicked.connect(self.settings_clicked)
+        self.alt_btn = QPushButton("")
+        self.alt_btn.clicked.connect(self.alt_clicked)
         self.cont_btn = QPushButton(tr("dub.run.continue", "Continue"))
         self.cont_btn.setProperty("class", "accent")
         self.cont_btn.clicked.connect(self.continue_clicked)
@@ -227,7 +231,7 @@ class RunPanel(QFrame):
 
     def _all_buttons(self) -> tuple[QPushButton, ...]:
         return (self.change_btn, self.play_btn, self.show_btn, self.settings_btn,
-                self.cont_btn, self.cancel_btn)
+                self.alt_btn, self.cont_btn, self.cancel_btn)
 
     def _buttons(self, *shown: QPushButton) -> None:
         for b in self._all_buttons():
@@ -323,11 +327,12 @@ class RunPanel(QFrame):
 
     def set_error(self, where: str, message: str, tooltip: str = "", title: str = "",
                   change: bool = True, hint: str = "", settings: bool = False,
-                  paused: bool = False) -> None:
+                  paused: bool = False, action: str = "", alt: str = "") -> None:
         """`settings`: an "Open Settings" button too (the error is fixed
         there: no AI key, a refused key, no credit, the budget). `paused`:
         nothing broke, the AI could not answer: amber and "Paused", not a
-        red "Error"."""
+        red "Error". `action`: another text for the Continue button; `alt`:
+        a second way on, a button that sends alt_clicked."""
         self._stop_clock()
         said_saved = any(w in message.lower() for w in ("is saved", "រក្សាទុក"))
         hint = hint or (
@@ -341,7 +346,11 @@ class RunPanel(QFrame):
         self.detail.setToolTip(tooltip)
         self._buttons(*(((self.change_btn,) if change else ())
                         + ((self.settings_btn,) if settings else ())
+                        + ((self.alt_btn,) if alt else ())
                         + (self.cont_btn, self.cancel_btn)))
+        if action:
+            self.cont_btn.setText(action)
+        self.alt_btn.setText(alt)
 
     def set_stopped(self, where: str, note: str = "", title: str = "",
                     change: bool = True, hint: str | None = None, action: str = "",

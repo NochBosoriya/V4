@@ -550,6 +550,10 @@ class DubProject:
                                                     "check": {}, "shorten": {},
                                                     "misheard": {}, "notes": {}}
         self.speaker_score = 0.0     # voice-clustering silhouette (0 = unclear)
+        # removing the original voices failed and the user chose to dub with
+        # them left under the new voices (the Dub tab's "Keep the original
+        # voices"); cleared when Prepare is redone, which tries again
+        self.keep_voices = False
 
     # -- persistence ------------------------------------------------------
     @property
@@ -577,6 +581,7 @@ class DubProject:
             "voice_track": self.voice_track, "mix_wav": self.mix_wav,
             "srt_path": self.srt_path, "output": self.output,
             "tr_cache": self.tr_cache, "speaker_score": self.speaker_score,
+            "keep_voices": self.keep_voices,
         }
 
     @classmethod
@@ -590,6 +595,7 @@ class DubProject:
             setattr(p, k, str(d.get(k) or ""))
         p.lines = [_from_dict(DubLine, x) for x in d.get("lines") or []]
         p.speaker_score = float(d.get("speaker_score") or 0.0)
+        p.keep_voices = bool(d.get("keep_voices"))
         tc = d.get("tr_cache") if isinstance(d.get("tr_cache"), dict) else {}
         p.tr_cache = {"draft": dict(tc.get("draft") or {}),
                       "review": dict(tc.get("review") or {}),
@@ -615,6 +621,8 @@ class DubProject:
                 p.steps[s]["ai"] = str(st["ai"])
             if st.get("note_km"):      # a failed task's message in Khmer
                 p.steps[s]["note_km"] = str(st["note_km"])
+            if st.get("why"):          # what failed ("separation": the Dub tab's choices)
+                p.steps[s]["why"] = str(st["why"])
         return p
 
     def save(self) -> None:
@@ -686,6 +694,8 @@ class DubProject:
         stale)."""
         if step not in STEP_IDS:
             return
+        if step == STEP_IDS[0]:
+            self.keep_voices = False       # Prepare again: try removing the voices again
         for s in STEP_IDS[STEP_IDS.index(step):]:
             if self.steps[s]["status"] != "pending":
                 self.steps[s] = {"status": "pending", "note": ""}
@@ -2328,6 +2338,37 @@ def ai_pause_error(step: str, exc: BaseException) -> AppError:
     return err
 
 
+# what Demucs / torch / numpy say when the computer has no memory left
+_NO_MEMORY_MARKS = ("not enough memory", "defaultcpuallocator", "memoryerror",
+                    "out of memory", "bad_alloc", "unable to allocate")
+
+
+def separation_error(exc: AppError) -> AppError:
+    """The message when the original voices could not be removed. The dub
+    stops there: it used to go on and mix the whole original sound, voices
+    and all, under the new voices with only a note on the task (a 61-min
+    drama on 25 Nov 2026: Demucs ran out of memory while the Recap tab was
+    separating the same video). The Dub tab then offers Try again and Keep
+    the original voices (DubProject.keep_voices). `.fail_kind` =
+    "separation"."""
+    raw = (getattr(exc, "en", "") or str(exc)).strip()
+    if any(m in raw.lower() for m in _NO_MEMORY_MARKS):
+        en = ("The original voices could not be removed: the computer ran out of memory. "
+              "Close other programs, or wait until RecapStudio's other work (for example a "
+              "recap of the same video) has finished, then try again.")
+        km = ("មិនអាចដកសំឡេងនិយាយដើមចេញបានទេ៖ កុំព្យូទ័រអស់អង្គចងចាំ (RAM)។ "
+              "សូមបិទកម្មវិធីផ្សេងៗ ឬរង់ចាំឱ្យការងារផ្សេងទៀតរបស់ RecapStudio "
+              "(ឧទាហរណ៍ Recap វីដេអូដដែលនេះ) ចប់សិន រួចព្យាយាមម្ដងទៀត។")
+    else:
+        if len(raw) > 300:
+            raw = raw[:300].rstrip() + "…"
+        en = f"The original voices could not be removed: {raw}"
+        km = f"មិនអាចដកសំឡេងនិយាយដើមចេញបានទេ៖ {getattr(exc, 'km', '') or raw}"
+    err = AppError(en, km)
+    err.fail_kind = "separation"
+    return err
+
+
 # ---------------------------------------------------------------------------
 # the engine
 # ---------------------------------------------------------------------------
@@ -2409,6 +2450,8 @@ class DubEngine:
             project.steps[step]["note_km"] = err.km
         if getattr(err, "ai_kind", ""):
             project.steps[step]["ai"] = err.ai_kind
+        if getattr(err, "fail_kind", ""):
+            project.steps[step]["why"] = err.fail_kind
         project.save()
 
     def run_all(self, project: DubProject,
@@ -2467,19 +2510,26 @@ class DubEngine:
         p.vocals_wav, p.music_wav = p.audio_wav, ""
         if p.options.background == "none":
             status, note = "done", "voices only: no music separation needed"
+        elif p.options.use_demucs and p.keep_voices:
+            # removing them failed earlier; the user chose to go on with them
+            status, note = "warn", "Original voices kept under the dub (your choice)"
         elif p.options.use_demucs:
             try:
                 sep = p.sub("audio", "sep", "x")
-                shutil.rmtree(os.path.dirname(sep), ignore_errors=True)
+                # the stems of an earlier run are made again; the pieces a
+                # long video's run finished before it stopped are kept, and
+                # Try again goes on from them
+                ap.reset_separation_dir(os.path.dirname(sep))
                 p.vocals_wav, p.music_wav = ap.separate_vocals(
                     p.audio_wav, os.path.dirname(sep),
                     progress=_sub(progress, 0.15, 0.9), cancel=cancel)
             except CancelledError:
                 raise
             except AppError as exc:
-                status, note = "warn", f"Voice separation unavailable ({exc.en}); " \
-                    "the original voices will remain under the dub"
-                log.warning(note)
+                # stop here: going on put the whole original sound, voices
+                # and all, under the new voices with only a note on the task
+                log.warning("voice separation failed: %s", exc.en)
+                raise separation_error(exc) from exc
         else:
             status, note = "warn", "Vocal separation turned off"
         p.asr_wav = p.sub("audio", "vocals_16k.wav")
@@ -6625,6 +6675,73 @@ if __name__ == "__main__":
     st = DubProject.load(m.path).steps["prepare"]
     expect(st["note"] == "bad value" and "note_km" not in st,
            "a plain Python error has no Khmer text (shown in English)")
+
+    # removing the original voices fails: the dub stops there in plain words
+    # (it used to go on and mix the old voices under the new ones), and
+    # "Keep the original voices" goes on without removing them
+    sv = DubProject(os.path.join(tmp, "sv.mp4"), os.path.join(tmp, "sv"),
+                    DubOptions(target_lang="km"))
+    open(sv.video, "wb").close()
+    sv_real = (ap.get_duration, ap.extract_audio, ap.separate_vocals, ap._run_ffmpeg)
+    sv_calls: list[str] = []
+
+    def _sv_oom(*a, **k):
+        sv_calls.append("separate")
+        raise AppError("Vocal separation (Demucs) failed (code 1): RuntimeError: [enforce fail "
+                       "at alloc_cpu.cpp:117] data. DefaultCPUAllocator: not enough memory: "
+                       "you tried to allocate 5163376864 bytes.",
+                       "ការបំបែកសំឡេង (Demucs) បរាជ័យ (កូដ 1)។")
+
+    def _sv_missing(*a, **k):
+        raise EngineNotAvailable("No voice/music separator: download the 'MDX-Net voice "
+                                 "separator' model.", "មិនមានឧបករណ៍បំបែកសំឡេង/តន្ត្រីទេ។")
+
+    ap.get_duration = lambda v: 3658.5
+    ap.extract_audio = lambda src, dst, **k: open(dst, "wb").close()
+    ap._run_ffmpeg = lambda *a, **k: sv_calls.append("ffmpeg")
+    ap.separate_vocals = _sv_oom
+    try:
+        sve = DubEngine(ai=None, config=None)
+        try:
+            sve.run_step(sv, "prepare")
+            stopped = ""
+        except AppError as exc:
+            stopped = exc.en
+        st = DubProject.load(sv.path).steps["prepare"]
+        expect(stopped.startswith("The original voices could not be removed: the computer ran "
+                                  "out of memory") and "5163376864" not in stopped
+               and st["status"] == "failed" and st.get("why") == "separation"
+               and "អស់អង្គចងចាំ" in st.get("note_km", "")
+               and "ffmpeg" not in sv_calls and not sv.step_done("prepare"),
+               f"voice removal out of memory: the dub stops, in plain words ({stopped[:70]})")
+        sv.keep_voices = True                    # the Dub tab's "Keep the original voices"
+        n_sep = sv_calls.count("separate")
+        sve.run_step(sv, "prepare")
+        st = DubProject.load(sv.path).steps["prepare"]
+        expect(st["status"] == "warn" and "your choice" in st["note"]
+               and sv_calls.count("separate") == n_sep and sv.music_wav == ""
+               and sv.vocals_wav == sv.audio_wav and DubProject.load(sv.path).keep_voices
+               and "why" not in st,
+               f"Keep the original voices: Prepare goes on without removing them ({st['note']})")
+        sv.invalidate_from("prepare")
+        expect(not sv.keep_voices and not DubProject.from_json(sv.to_json()).keep_voices,
+               "Redo from Prepare tries removing the voices again")
+        ap.separate_vocals = _sv_missing
+        try:
+            sve.run_step(sv, "prepare")
+            stopped = ""
+        except AppError as exc:
+            stopped = exc.en
+        st = DubProject.load(sv.path).steps["prepare"]
+        expect(stopped.startswith("The original voices could not be removed: No voice/music "
+                                  "separator") and st.get("why") == "separation"
+               and st.get("note_km", "").endswith("មិនមានឧបករណ៍បំបែកសំឡេង/តន្ត្រីទេ។"),
+               f"no separator at all: a stop too, in its own words ({stopped[:70]})")
+        sv.options.background = "none"           # voices only: nothing to remove
+        sve.run_step(sv, "prepare")
+        expect(sv.step_status("prepare") == "done", "voices only: no separation, no stop")
+    finally:
+        ap.get_duration, ap.extract_audio, ap.separate_vocals, ap._run_ffmpeg = sv_real
 
     # readiness: a route whose provider has no key is a note (another keyed
     # provider answers), not a blocker that asks "Continue anyway?" every dub
