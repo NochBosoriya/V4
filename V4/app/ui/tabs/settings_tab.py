@@ -3,6 +3,7 @@ model manager, and settings export/import. No licensing/activation UI."""
 from __future__ import annotations
 
 import os
+import shutil
 import threading
 from typing import TYPE_CHECKING
 
@@ -27,6 +28,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QToolButton,
@@ -42,9 +44,20 @@ from app.core.config_manager import (
     Route,
     key_out_of_credit,
 )
-from app.core.i18n import get_language, tr
+from app.core.i18n import get_language, tr, tr_text
 from app.core.logger import get_logger
-from app.core.paths import models_dir
+from app.core.paths import models_dir, projects_dir
+
+
+def de_batches(config) -> int:
+    """The "AI batches at once" setting (dub_engine reads the same)."""
+    from app.engines.dub_engine import ai_batches_at_once
+    return ai_batches_at_once(config)
+
+
+def de_batches_max() -> int:
+    from app.engines.dub_engine import _AI_WORKERS_MAX
+    return _AI_WORKERS_MAX
 
 if TYPE_CHECKING:
     from app.ui.context import AppContext
@@ -699,6 +712,47 @@ class SettingsTab(QWidget):
                 lambda _i, f=feature: self._route_provider_changed(f, primary=False))
             model.currentTextChanged.connect(lambda _t, f=feature: self._route_changed(f))
             fb_model.currentTextChanged.connect(lambda _t, f=feature: self._route_changed(f))
+
+        # how many AI batches a dub sends at once (translation, checks,
+        # rewording): faster with paid keys, no gain on the free plan
+        row = len(FEATURES) + 1
+        grid.addWidget(QLabel(tr("settings.batches.label", "AI batches at once")), row, 0)
+        self.batches_spin = QSpinBox(box)
+        self.batches_spin.setRange(1, de_batches_max())
+        self.batches_spin.setValue(de_batches(self.ctx.config))
+        self.batches_spin.setToolTip(tr(
+            "settings.batches.tip",
+            "How many groups of lines a dub sends to the AI at the same time "
+            "(translating, checking the meaning, rewording long lines)."))
+        grid.addWidget(self.batches_spin, row, 1)
+        note = QLabel(tr(
+            "settings.batches.note",
+            "3 is right for free keys: free Gemini allows 15 requests a minute for all "
+            "your keys together, and 3 at once already reach that. With paid keys, "
+            "6–10 makes the AI part of a long dub up to about 3× faster."), box)
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#8b949e;")
+        grid.addWidget(note, row, 2, 1, 3)
+        self.batches_spin.valueChanged.connect(
+            lambda v: self.ctx.config.set("ai.batches_at_once", int(v)))
+
+        # Google's free per-minute limits, kept for the whole app (#51)
+        self.pace_check = QCheckBox(tr("settings.pace.label",
+                                       "Keep to Google's free per-minute limits (Gemini)"), box)
+        on = self.ctx.config.get("ai.gemini_pace", True)
+        self.pace_check.setChecked(not (on is False or str(on).lower() in ("0", "false", "off")))
+        grid.addWidget(self.pace_check, row + 1, 0, 1, 2)
+        pace_note = QLabel(tr(
+            "settings.pace.note",
+            "Free Gemini allows 15 requests a minute on Flash-Lite and 5 on Flash, for all the "
+            "keys of a Google project together; going over gets requests refused. The app "
+            "sends at most 12 and 4 a minute. Turn this off only with paid keys (billing on)."),
+            box)
+        pace_note.setWordWrap(True)
+        pace_note.setStyleSheet("color:#8b949e;")
+        grid.addWidget(pace_note, row + 1, 2, 1, 3)
+        self.pace_check.toggled.connect(
+            lambda v: self.ctx.config.set("ai.gemini_pace", bool(v)))
         return box
 
     def _cached_models(self, provider: str) -> list[str]:
@@ -1063,6 +1117,28 @@ class SettingsTab(QWidget):
         dl_row.addWidget(b_pick)
         grid.addLayout(dl_row, 3, 1)
 
+        # where dubs keep their sound files (TODO #41: C: was 98 % full)
+        grid.addWidget(QLabel(tr("settings.proj_dir", "Projects folder")), 4, 0)
+        pr = QHBoxLayout()
+        self.proj_dir_edit = QLineEdit(box)
+        self.proj_dir_edit.setReadOnly(True)
+        self.proj_dir_edit.setToolTip(tr(
+            "settings.proj_dir.tip", "Dubs keep their sound files, voices and translations "
+            "here: a long video takes several GB. Choose a folder on a drive with room."))
+        pr.addWidget(self.proj_dir_edit, 1)
+        b_proj = QPushButton(tr("settings.proj_dir.change", "Change…"), box)
+        b_proj.clicked.connect(self._change_projects_dir)
+        pr.addWidget(b_proj)
+        b_open = QPushButton(tr("settings.proj_dir.open", "Open"), box)
+        b_open.clicked.connect(lambda: os.startfile(str(projects_dir())))  # noqa: S606
+        pr.addWidget(b_open)
+        grid.addLayout(pr, 4, 1)
+        self.proj_dir_note = QLabel("", box)
+        self.proj_dir_note.setStyleSheet("color: #8b949e;")
+        self.proj_dir_note.setWordWrap(True)
+        grid.addWidget(self.proj_dir_note, 5, 1)
+        self._show_projects_dir()
+
         misc = QHBoxLayout()
         b_models_dir = QPushButton(tr("settings.open_models", "Open models folder"), box)
         b_models_dir.clicked.connect(self._open_models_dir)
@@ -1071,8 +1147,100 @@ class SettingsTab(QWidget):
         b_env.clicked.connect(self._check_environment)
         misc.addWidget(b_env)
         misc.addStretch(1)
-        grid.addLayout(misc, 4, 0, 1, 2)
+        grid.addLayout(misc, 6, 0, 1, 2)
         return box
+
+    # -- projects folder ----------------------------------------------------
+    def _show_projects_dir(self) -> None:
+        """The folder, and the room left on its drive."""
+        d = projects_dir()
+        self.proj_dir_edit.setText(str(d))
+        try:
+            free = shutil.disk_usage(d).free / 1024 ** 3
+            self.proj_dir_note.setText(tr("settings.proj_dir.free", "{gb} GB free on that drive")
+                                       .replace("{gb}", f"{free:.0f}"))
+        except OSError:
+            self.proj_dir_note.setText("")
+
+    def _busy_now(self) -> str:
+        """What is running (a dub…), "" = nothing: the projects must not move then."""
+        main = getattr(self.ctx, "main", None)
+        tabs = getattr(main, "tabs", None)
+        for i in range(tabs.count() if tabs is not None else 0):
+            busy = getattr(tabs.widget(i), "busy_reason", None)
+            reason = busy() if callable(busy) else ""
+            if reason:
+                return reason
+        try:
+            if self.ctx.pool.active_count():
+                return tr("settings.proj_dir.working", "A task is running.")
+        except Exception:
+            pass
+        return ""
+
+    def _change_projects_dir(self) -> None:
+        from pathlib import Path
+
+        from app.core.projects_folder import folder_size, move_projects
+        title = tr("settings.proj_dir", "Projects folder")
+        cur = projects_dir()
+        d = QFileDialog.getExistingDirectory(self, title, str(cur))
+        if not d or os.path.normcase(os.path.abspath(d)) == os.path.normcase(str(cur)):
+            return
+        busy = self._busy_now()
+        if busy:
+            QMessageBox.information(self, title, busy + "\n\n" + tr(
+                "settings.proj_dir.wait", "Change the projects folder when it has finished "
+                "(or after pressing Cancel on it)."))
+            return
+        size = folder_size(cur) / 1024 ** 3
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(title)
+        box.setText(tr("settings.proj_dir.ask", "New projects will go to:\n{new}\n\n"
+                       "Move the projects you have now ({gb} GB) there too? That frees the "
+                       "space where they are now. Nothing is deleted until everything is "
+                       "copied.").replace("{new}", d).replace("{gb}", f"{size:.1f}"))
+        move_b = box.addButton(tr("settings.proj_dir.move", "Move them"),
+                               QMessageBox.ButtonRole.AcceptRole)
+        new_b = box.addButton(tr("settings.proj_dir.only_new", "Only new projects"),
+                              QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(move_b)
+        box.exec()
+        if box.clickedButton() is new_b:
+            from app.core.paths import set_projects_dir
+            set_projects_dir(d)
+            self._show_projects_dir()
+            return
+        if box.clickedButton() is not move_b:
+            return
+        from PySide6.QtWidgets import QProgressDialog
+
+        from app.ui.workers import FnWorker
+        dlg = QProgressDialog(tr("settings.proj_dir.moving", "Moving the projects…"),
+                              tr("common.cancel", "Cancel"), 0, 1000, self)
+        dlg.setWindowTitle(title)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        worker = FnWorker(move_projects, cur, Path(d))
+        worker.progress.connect(lambda f, t: (dlg.setValue(int(f * 1000)),
+                                              dlg.setLabelText(tr_text(t))))
+        dlg.canceled.connect(worker.cancel)
+
+        def finished(msg: str = "") -> None:
+            dlg.close()
+            self._show_projects_dir()
+            if msg:
+                QMessageBox.information(self, title, msg)
+
+        worker.finished_ok.connect(lambda _n: finished(tr(
+            "settings.proj_dir.moved", "The projects are now in:\n{new}").replace("{new}", d)))
+        worker.failed.connect(lambda en, km: (finished(), QMessageBox.warning(
+            self, title, km if (get_language() == "km" and km) else en)))
+        worker.cancelled.connect(lambda: finished(tr(
+            "settings.proj_dir.cancelled", "Stopped: the projects stay where they were.")))
+        self._start_worker(worker)
 
     def _language_changed(self, _idx: int) -> None:
         code = self.lang_combo.currentData() or "en"

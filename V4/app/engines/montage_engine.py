@@ -593,10 +593,14 @@ def assemble_recap(video: str, rows: list, out_path: str,
             except CancelledError:
                 raise
             except Exception as exc:
-                log.warning("No voice separation (%s); keeping the original audio",
-                            getattr(exc, "en", exc))
-                LOG_BUS.publish("[montage] voice separation unavailable — the "
-                                "original audio stays under the narration")
+                # stop here, as the dub does (the user's choice, 25 Nov): going
+                # on put the original voices under the narration with only a
+                # console line. The Recap tab offers Try again / Keep the
+                # original voices (remove_voices off for that one video).
+                from app.engines.dub_engine import separation_error
+                err = exc if isinstance(exc, AppError) else AppError(str(exc), str(exc))
+                log.warning("voice separation failed: %s", err.en)
+                raise separation_error(err) from exc
 
         # ---------------- Phase 2: encode clips -------------------------
         vargs = me._vcodec_args(me.ExportPreset(vcodec=opts.vcodec or "libx264",

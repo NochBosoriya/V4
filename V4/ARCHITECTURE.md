@@ -200,7 +200,12 @@ class AIEngine:
     # Nothing answered in a round (2026-11-26; three real dub pauses said "out
     # of credit" while the route's other models were only busy): the models
     # skipped at the start because _block_kind says "busy"/"timeout"
-    # (held_back) are asked at once; then a model whose keys were all at their
+    # (held_back) are asked at once; then a model that got only
+    # _FALLBACK_READ_S (90 s, another model could answer) and did not answer
+    # in it (slow_seen) is asked once more with the full _HTTP_TIMEOUT wait
+    # (2026-11-27: overnight the one model with quota left took > 90 s, the
+    # next was out of today's quota, and the dub paused twice); then a model
+    # whose keys were all at their
     # per-minute limit (minute_seen) is waited for (within _MAX_KEY_WAIT_S);
     # then the overloaded ones (busy_seen) by _BUSY_WAITS — and any minute
     # ones free by then. Only then the pause: busy -> _busy_error(); every
@@ -778,7 +783,9 @@ cloning engines.
 - `app/engines/auto_pipeline.py` — `AutoPipeline.run(episodes, AutoOptions)`:
   recap or full dub per episode + overlays + 9:16 + thumbnail, resumable.
 - AI reliability: per-provider fallback models (`provider.<p>.fallback_models`,
-  Gemini default `gemini-flash-latest` → `gemini-flash-lite-latest`); a route
+  Gemini default `gemini-flash-latest` → `gemini-flash-lite-latest` →
+  `gemini-3.1-flash-lite` (the last added 2026-11-27: overnight it was the one
+  model with free quota left, and only the draft route named it); a route
   whose provider has no keys falls back to a keyed default route; 404
   "retired" and Gemini daily-quota errors block only that model (1 h);
   per-minute limits are waited out; keys out of quota are retried after 1 h,
@@ -939,7 +946,10 @@ def startup_report() -> dict  # {gpu: str|None, vram_gb, cuda: bool, disk_free_g
   class WorkerPool:  # keeps refs so threads aren't GC'd; cancel_all()
   ```
 - `app/ui/widgets.py`: `ConsoleDock` (QPlainTextEdit, subscribes LOG_BUS via
-  queued signal, max 5000 lines), `VideoPreview` (QMediaPlayer+QVideoWidget,
+  queued signal, max 5000 lines; since 2026-11-27 lines are gathered under a
+  lock and added in one `appendPlainText` per UI-thread turn (`_flush_due` /
+  `_flush`): one by one, 3,000 lines froze the window 0.55 s, now 0.06 s),
+  `VideoPreview` (QMediaPlayer+QVideoWidget,
   open(path), position slider, play/pause), `TimelineGrid` (QTableWidget
   wrapper: set_rows(list[TimelineRow]), rows(), inline edit, per-row timing
   warning highlight `#f8514966`), `DropArea` mixin (file drag&drop),
@@ -1059,6 +1069,84 @@ def startup_report() -> dict  # {gpu: str|None, vram_gb, cuda: bool, disk_free_g
   (SetThreadExecutionState) and the taskbar flashes at the end. A tab with
   `busy_reason()` makes MainWindow ask before closing; a task left
   "running" by a closed app opens as stopped ("interrupted").
+- Dub tab Lines table (2026-11-27): no widget per row. It used to put two
+  QComboBoxes (speaker, voice) and a ▶ QToolButton in every row; a 3 h 40
+  min dub (7,500 lines) made 22,500 widgets and froze the window ("not
+  responding") on opening the project (59 s), at the end of every run or
+  pause (128 s), on one changed voice (197 s) and on a language switch
+  (114 s), measured on a copy of the user's project with 5,689 lines. Now
+  every cell is a QTableWidgetItem: `_set_line_row(r, i)` fills row r from
+  line i (`_speaker_item`, `_voice_item` — tint in `LOOK_ROLE`); delegates
+  `_ChoiceCell` (L_SPK / L_VOICE: painted like the theme's QComboBox through
+  a hidden template combo per tint; a click → `editItem` → a real
+  `_PopupCombo` that opens its list at once, applies the pick via
+  `_speaker_picked` / `_voice_picked` and closes when the list closes) and
+  `_PlayCell` (▶ painted as a QToolButton; `cellClicked` plays it).
+  `_row_of` maps line → row; `_refresh_line_rows(lines)` redoes only those
+  rows (one voice / speaker change, right-click voice). Double-click seeks
+  the preview except on Speaker / Voice / ▶ / Translation. `retranslate()`
+  refills the table (its words follow the language). Now: open 1.6 s,
+  rebuild 1.3 s (half of it `resizeRowsToContents`), one voice 0.06 s,
+  language switch 1.7 s.
+- 2026-11-27, the user's TODO #35–#41:
+  - #35 `theme.rgba(hex)` / `theme.css_rgba(hex)`: "#RRGGBBAA" tints for Qt
+    (it reads 8 digits as #AARRGGBB: the Lines "blue" showed green, "yellow"
+    purple-red). Used by dub_tab (fit / review / shortened / voice tints),
+    widgets.TimelineGrid (WARN_BG) and the Overlay colour button's dialog.
+  - #36 montage_engine.assemble_recap: voice removal failing with
+    `remove_voices` on now raises `dub_engine.separation_error` (it used to
+    keep the original voices under the narration, a console line only).
+    `FnWorker.error` holds the exception; recap_tab `_run_task(on_fail=)`,
+    `_start_assemble`, `_ask_separation` (Try again / Keep the original
+    voices = `remove_voices` off for that video / Cancel); Full Pipeline's
+    `out["why"] == "separation"` asks the same. Batch / series: the episode
+    fails with the plain message. Transcription still falls back to the
+    original sound (nothing of it reaches the video).
+  - #37 publisher `_fb_error(status, json, text, en_head, km_head)`: plain
+    en/km per Graph error (190 expired token; 100 + "does not exist" wrong
+    Page ID / user token; 10 / 200–299 / "cannot call api" permissions:
+    pages_show_list + pages_read_engagement + pages_manage_posts; 4/17/32/613
+    busy; 368 blocked), Facebook's words in brackets, `.retryable`. Uploads
+    to graph.facebook.com (`_FB_VIDEO = _FB_GRAPH`: graph-video deprecated).
+    publish_tab `_FB_HELP` step by step (tr "publish.fb.help"); the Page check
+    shows the message in the UI language.
+  - #38 widgets.FlowLayout (wrapping row, `right=`), dub_widgets.ElidedLabel
+    (section summaries end in "…") and TileRow (hardware tiles 1 × 4 or
+    2 × 2): the Dub task panel's content needed 652–708 px in a 510 px view at
+    1100 px (Khmer). RunPanel `_place_buttons`: the buttons beside the title,
+    or under it (wrapping) when the title would keep < `_TITLE_ROOM`; the box
+    is a "clear" widget. Dub tab: equal split (was 3:2 with the right side
+    held at 735 px by the Glossary page's one-row buttons), Glossary note on
+    its own row, Output page scrolls (`scroll_page`) with WrapLongRows and
+    flowing buttons, task counts in a FlowLayout. Lines: fixed columns
+    narrower (Start/End 72, Speaker 140, Fit 108); `_fit_line_columns`
+    (resize event filter and before the fill measures heights): Original /
+    Translation Stretch while each gets ≥ `_TEXT_MIN` 110 px, else 110 px and
+    the table scrolls sideways (they were one character wide at 1440 px).
+  - #39 theme QSS font-family "Segoe UI", "Khmer UI", "Kantumruy Pro", …:
+    Kantumruy Pro's joined វា looks like ភ at 9.5 pt; Windows' Khmer UI
+    draws them apart. Video / poster fonts unchanged.
+  - #40 dub_engine: `_fix_wrong_script` puts Glossary names right first
+    (`_glossary_names`: a foreign-script term → its target, spaces between
+    letters allowed, never a target the voice cannot read), then asks the AI
+    in batches of 20 through `_parallel` (it sent all 418 lines at once: two
+    lost tries, 98 lines left Chinese). `_step_translate`: drafts / reviews
+    still in a foreign script are not cached, and such cached ones are asked
+    again (`usable`; 381 bad drafts were reused run after run); the Glossary
+    names are put in before caching. `_numbered.clean` drops an echoed
+    original before "->" / "=>" / "→".
+  - #41 paths: `projects_dir()` reads `storage.json` (app data folder;
+    "projects_dir", "older"), `project_roots()` (current first, then the
+    default and older folders that exist), `project_file(name)`,
+    `set_projects_dir(folder)`. app/core/projects_folder.py `move_projects`
+    (refuses inside / around itself and a drive without room + 1 GB; copies
+    file by file, checks sizes, then `set_projects_dir`, then deletes the old
+    copies). `DubProject.load` rebases every path inside the stored
+    `work_dir` to the folder it is loaded from (`_rebase_paths`).
+    `_dub_projects` / `project_json_for` look in every root; recap JSONs via
+    `project_file`. Settings → Application settings → Projects folder
+    (Change… asks Move them / Only new projects; refused while a task runs;
+    a progress dialog with Cancel).
 - Dub tab layout (the user's design, 2026-11-11; parts in
   `app/ui/dub_widgets.py`, icons painted with QPainter — no icon font):
   "⚙ Dubbing settings" folds away (remembered in `ui.dub.settings_open`;

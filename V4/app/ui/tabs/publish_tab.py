@@ -37,9 +37,9 @@ from PySide6.QtWidgets import (
 )
 
 from app.core import publisher as pub
-from app.core.i18n import tr
+from app.core.i18n import pick, tr
 from app.core.logger import get_logger
-from app.core.paths import projects_dir
+from app.core.paths import project_roots
 from app.ui.langs import LANGS
 from app.ui.widgets import ProgressRow, scroll_page
 from app.ui.workers import FnWorker
@@ -55,10 +55,20 @@ _YT_HELP = (
     "2. OAuth consent screen → External → add your Google account as a test user.\n"
     "3. Credentials → Create credentials → OAuth client ID → type “Desktop app”.\n"
     "4. Paste the client ID and secret here, then press Connect and sign in.")
+# the permissions Meta's Page Videos reference names for posting a video
+# (27 Nov 2026; the old text asked for publish_video, which it no longer lists)
 _FB_HELP = (
-    "Use a Page access token with pages_manage_posts + pages_read_engagement "
-    "+ publish_video (Meta for Developers → Graph API Explorer → your app → "
-    "Get Page Access Token). The Page ID is on the Page's About section.")
+    "How to get a token:\n"
+    "1. developers.facebook.com → Tools → Graph API Explorer.\n"
+    "2. Pick your app (Meta App), then add the permissions pages_show_list, "
+    "pages_read_engagement and pages_manage_posts.\n"
+    "3. Press Generate Access Token, log in with a Facebook account that can post "
+    "on the Page, and allow the Page.\n"
+    "4. Under “User or Page” choose your Page, then copy the token shown.\n"
+    "5. A token from the Explorer lasts about an hour: open it in the Access Token "
+    "Debugger, press “Extend Access Token”, then take the Page's token again — a "
+    "Page token made from the extended one does not expire.\n"
+    "The Page ID is on the Page: About → Page transparency.")
 
 
 # the picture shapes a post can have: (key, label, width, height)
@@ -389,7 +399,9 @@ class PublishTab(QWidget):
     def _project_context(self, video: str) -> str:
         """Story context from the Full Dub project that produced (or uses) this video."""
         target = os.path.normcase(os.path.abspath(video))
-        for pj in glob.glob(str(projects_dir() / "dub" / "*" / "project.json")):
+        pjs = [pj for root in project_roots()
+               for pj in glob.glob(str(root / "dub" / "*" / "project.json"))]
+        for pj in pjs:
             try:
                 d = json.load(open(pj, encoding="utf-8"))
             except Exception:
@@ -456,7 +468,7 @@ class PublishTab(QWidget):
 
     def _fb_set(self) -> None:
         pid, tok = self.fb.page()
-        dlg = _CredDialog(self, "Facebook Page", _FB_HELP,
+        dlg = _CredDialog(self, "Facebook Page", tr("publish.fb.help", _FB_HELP),
                           [("Page ID", pid, False), ("Page access token", tok, True)])
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
@@ -465,7 +477,7 @@ class PublishTab(QWidget):
         w = FnWorker(self.fb.page_name)
         w.finished_ok.connect(lambda name: (self._refresh_accounts(),
                                             self.fb_status.setText(f"✔ {name}")))
-        w.failed.connect(lambda en, km: QMessageBox.warning(self, "Facebook", en))
+        w.failed.connect(lambda en, km: QMessageBox.warning(self, "Facebook", pick(en, km)))
         self._start(w)
 
     # metadata / upload ----------------------------------------------------

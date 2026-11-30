@@ -51,7 +51,7 @@ from app.core.ai_engine import (
 )
 from app.core.errors import AppError, CancelledError, EngineNotAvailable
 from app.core.logger import LOG_BUS, get_logger
-from app.core.paths import models_dir, pip_install, projects_dir
+from app.core.paths import project_roots, models_dir, pip_install, projects_dir
 from app.engines import audio_pipeline as ap
 from app.engines import km_order
 from app.engines import numbers as nb
@@ -202,11 +202,39 @@ _LATE_OK = 0.4       # s a line may push the next one late before its words are 
 # AI batches asked at the same time (translate, review, meaning check,
 # shortening). One after the other, a 1-hour drama's 169 translate requests
 # took 22 minutes; the AI services answer several at once.
-_AI_WORKERS = 3
+_SAVE_LOCK = threading.RLock()   # one DubProject.save at a time
+# Lines per AI request when translating, reviewing and checking the meaning
+# (#52, 30 Nov): free Gemini counts requests, not words — 50 lines a request
+# instead of 20 need about 2.5x fewer requests for the same dub
+_TR_BATCH = 50
+_ANSWER_TOKENS_PER_LINE = 220      # answer room per line (Khmer, thinking included)
+# Translation qualities with the AI review (#55): "high" checks the meaning of
+# every line, "balanced" only of the lines the review changed
+_REVIEWED = ("high", "balanced")
+_AI_WORKERS = 3          # AI batches at once unless Settings say otherwise
+_AI_WORKERS_MAX = 10
+
+
+def ai_batches_at_once(config) -> int:
+    """Settings → "AI batches at once" (1-10, 3 when not set). More is faster
+    only with paid keys: free Gemini allows 15 requests a minute for all of
+    one project's keys together, and 3 at once already reach that."""
+    try:
+        n = int(config.get("ai.batches_at_once", _AI_WORKERS)) if config is not None \
+            else _AI_WORKERS
+    except Exception:            # not a number, or the settings unreadable
+        n = _AI_WORKERS
+    return max(1, min(_AI_WORKERS_MAX, n))
+
 # Synthesize: from this many lines on, the lines found too long are reworded
 # while later lines are still being voiced, every _REWORD_EVERY voiced lines
 _OVERLAP_MIN_LINES = 150
 _REWORD_EVERY = 100
+# Synthesize, when the voice service turns lines down: a line that failed is
+# sent again this many times at once (3 tries each) while the lines after it
+# wait to be checked, and the last rounds of tries stop after this long
+_TTS_RESENDS = 3
+_TTS_RETRY_S = 600.0
 _FAST_MARGIN = 0.1   # speed-up past COMFORT_TEMPO not worth rewording a line for
 # Bumped when the translation prompts change: cached drafts of an older
 # version are translated again instead of reused.
@@ -480,7 +508,7 @@ class DubOptions:
     vary_pitch: bool = False     # shift same-gender characters' pitch apart
     background: str = "keep"     # "keep" music & effects | "none" = voices only
     auto_shorten: bool = True    # AI-shorten lines whose real speech is too long
-    quality: str = "high"        # "high" = translate + review, "fast" = 1 pass
+    quality: str = "high"        # "high" = translate + review + meaning check of every line, "balanced" = meaning check of the lines the review changed, "fast" = 1 pass
     style: str = ""
     # strongest speed-up of a line too long for its time, the last resort:
     # lines are fitted at COMFORT_TEMPO (1.4x) — longer ones said more
@@ -626,17 +654,44 @@ class DubProject:
         return p
 
     def save(self) -> None:
-        os.makedirs(self.work_dir, exist_ok=True)
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.to_json(), f, ensure_ascii=False, indent=1)
-        os.replace(tmp, self.path)
+        """Write project.json. AI batches running at once save while the
+        others add to tr_cache: json.dump (with indent: Python's own encoder,
+        ~1 s for a long drama) went through the dict while it grew, and
+        "dictionary changed size during iteration" stopped a 3 h 40 min
+        dub's voicing (27 Nov). It now writes a copy taken in one go (dict()
+        of a dict is copied in C, no other thread runs meanwhile), one save
+        at a time (two at once wrote the same .tmp file)."""
+        with _SAVE_LOCK:
+            os.makedirs(self.work_dir, exist_ok=True)
+            for attempt in range(3):
+                try:
+                    data = self.to_json()
+                    data["tr_cache"] = {k: dict(v) if isinstance(v, dict) else v
+                                        for k, v in dict(self.tr_cache).items()}
+                    data["steps"] = {k: dict(v) if isinstance(v, dict) else v
+                                     for k, v in dict(self.steps).items()}
+                    break
+                except RuntimeError:            # changed while being copied
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.05)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, self.path)
 
     @classmethod
     def load(cls, path: str) -> "DubProject":
         with open(path, "r", encoding="utf-8") as f:
-            p = cls.from_json(json.load(f))
-        p.work_dir = os.path.dirname(os.path.abspath(path))
+            d = json.load(f)
+        here = os.path.dirname(os.path.abspath(path))
+        was = str(d.get("work_dir") or "") if isinstance(d, dict) else ""
+        if was and os.path.normcase(os.path.abspath(was)) != os.path.normcase(here):
+            # the folder was moved (Settings → Projects folder, or by hand):
+            # its sound files, voices and samples are here now
+            d = _rebase_paths(d, was, here)
+        p = cls.from_json(d)
+        p.work_dir = here
         return p
 
     @classmethod
@@ -2246,8 +2301,36 @@ def _project_video(pj: Path) -> str:
 
 
 def _dub_projects() -> list[Path]:
-    root = projects_dir() / "dub"
-    return sorted(root.glob("*/project.json")) if root.is_dir() else []
+    """Every dub project: in the projects folder, and in the folders used
+    before it was changed (Settings → Projects folder)."""
+    out: list[Path] = []
+    for base in project_roots():
+        root = base / "dub"
+        if root.is_dir():
+            out += sorted(root.glob("*/project.json"))
+    return out
+
+
+_SLASHES = "\\/"
+
+
+def _rebase_paths(obj, old: str, new: str):
+    """`obj` (a project's JSON) with every path inside folder `old` moved to
+    the same place inside `new`."""
+    o = os.path.normcase(os.path.abspath(old)).rstrip(_SLASHES)
+    if isinstance(obj, dict):
+        return {k: _rebase_paths(v, old, new) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_rebase_paths(v, old, new) for v in obj]
+    if isinstance(obj, str) and obj and (":" in obj or obj.startswith(("\\", "/"))):
+        try:
+            a = os.path.normcase(os.path.abspath(obj))
+        except (ValueError, OSError):
+            return obj
+        if a == o or a.startswith(o + os.sep):
+            rest = os.path.abspath(obj)[len(o):].lstrip(_SLASHES)
+            return os.path.join(new, rest) if rest else new
+    return obj
 
 
 def _project_dir(video: str) -> Path:
@@ -2260,7 +2343,13 @@ def project_json_for(video: str) -> str:
     """The project.json of `video`'s dub, "" = none yet: in the folder named
     after its path, or a project relinked to it (find_moved_project)."""
     pj = _project_dir(video) / "project.json"
-    return str(pj) if pj.is_file() else _linked_project(video)
+    if pj.is_file():
+        return str(pj)
+    for base in project_roots()[1:]:     # made before the folder was changed
+        old = base / "dub" / pj.parent.name / "project.json"
+        if old.is_file():
+            return str(old)
+    return _linked_project(video)
 
 
 def _linked_project(video: str) -> str:
@@ -3766,11 +3855,11 @@ class DubEngine:
         _emit(progress, 0.0, "Checking the transcript for misheard words")
         misheard = self._fix_mishearings(p, cancel)
         self.scene_notes = {}
-        if p.options.quality == "high":
+        if p.options.quality in _REVIEWED:
             _emit(progress, 0.02, "Reading the whole scene for meaning")
             self.scene_notes = self._scene_notes(p, cancel)
-        batch = 20
-        two_pass = p.options.quality == "high"
+        batch = _TR_BATCH
+        two_pass = p.options.quality in _REVIEWED
         lang = _base_lang(p.options.target_lang)
         series = p.options.series.strip()
         drafts: list[str] = [""] * n
@@ -3815,8 +3904,15 @@ class DubEngine:
                 for i in todo}
         resumed = 0
         jobs: list[list[int]] = []
+        def usable(i: int, t) -> bool:
+            """A cached answer still in the original's script (the original
+            left as it was, a Chinese name in a Khmer line) is asked again:
+            381 such drafts came back run after run (27 Nov)."""
+            return bool(t) and not self._wrong_script(p, t, p.lines[i].source)
+
         for idx in batches:
             cached = {i: p.tr_cache["draft"].get(ckey[i]) for i in idx}
+            cached = {i: (t if usable(i, t) else None) for i, t in cached.items()}
             missing = [i for i in idx if not cached[i]]
             for i in idx:
                 if cached[i]:
@@ -3830,11 +3926,13 @@ class DubEngine:
             out = self._translate_batch(p, missing, drafts, cancel)
             with lock:
                 for i, t in zip(missing, out):
+                    t = self._glossary_names(p, t)      # 族长 -> the Glossary's word
                     drafts[i] = t
-                    p.tr_cache["draft"][ckey[i]] = t
+                    if usable(i, t):                     # else asked again next time
+                        p.tr_cache["draft"][ckey[i]] = t
                 p.save()                      # keep finished batches
 
-        # a few batches at a time (_AI_WORKERS); each sees the lines before it
+        # a few batches at a time (_ai_workers()); each sees the lines before it
         # translated when they are, else in the original
         k0 = len(batches) - len(jobs)
         self._parallel(jobs, draft, cancel, say=lambda d, idx: _emit(
@@ -3848,9 +3946,10 @@ class DubEngine:
             for idx in batches:
                 rkey = {i: _sha1(ckey[i], drafts[i]) for i in idx}
                 rkeys.update(rkey)
-                missing = [i for i in idx if not p.tr_cache["review"].get(rkey[i])]
+                missing = [i for i in idx
+                           if not usable(i, p.tr_cache["review"].get(rkey[i]))]
                 for i in idx:
-                    if rkey[i] in p.tr_cache["review"]:
+                    if i not in missing:
                         final[i] = p.tr_cache["review"][rkey[i]]
                 if missing:
                     jobs.append(missing)
@@ -3859,8 +3958,10 @@ class DubEngine:
                 out = self._review_batch(p, missing, drafts, final, cancel)
                 with lock:
                     for i, t in zip(missing, out):
+                        t = self._glossary_names(p, t)
                         final[i] = t
-                        p.tr_cache["review"][rkeys[i]] = t
+                        if usable(i, t):
+                            p.tr_cache["review"][rkeys[i]] = t
                     p.save()
 
             k0 = k + len(batches) - len(jobs)
@@ -3880,8 +3981,17 @@ class DubEngine:
         fixed = self._fix_wrong_script(p, cancel)
         meant = 0
         if two_pass:
-            _emit(progress, 0.97, "Checking that every line means what the original says")
-            meant = self._check_meaning(p, list(range(n)), cancel)
+            if p.options.quality == "balanced":
+                # only what the review changed is checked again (#55): the
+                # lines it left as drafted were read once already
+                check_idx = [i for i in range(n)
+                             if i not in kept and final[i].strip() != drafts[i].strip()]
+                _emit(progress, 0.97, f"Checking the meaning of the {len(check_idx)} lines "
+                                      "the review changed")
+            else:
+                check_idx = list(range(n))
+                _emit(progress, 0.97, "Checking that every line means what the original says")
+            meant = self._check_meaning(p, check_idx, cancel)
         spelled = self._fix_spelling(p, range(n))
         # nouns in Khmer order (ប្រធានថ្នាក់, not the Chinese order ថ្នាក់ប្រធាន)
         ordered = self._fix_word_order(p, range(n))
@@ -4102,35 +4212,72 @@ class DubEngine:
         lang = p.options.target_lang
         return foreign_script(text, lang) or latin_leftover(text, lang, source)
 
+    def _glossary_names(self, p: DubProject, text: str) -> str:
+        """A Glossary name or term left in the original script inside a
+        translation ("គាត់ធ្វើជាប្រធាន族长", "蕭尘 ខ្ញុំ…") written as the
+        Glossary says: no AI call, and the voice can read it. Spaces between
+        its letters are allowed ("顾 明")."""
+        lang = p.options.target_lang
+        if not text or not foreign_script(text, lang):
+            return text                     # nothing in another script: most lines
+        for g in sorted(p.glossary, key=lambda g: -len(g.source or "")):
+            src, tgt = (g.source or "").strip(), (g.target or "").strip()
+            # (a target the voice cannot read — Latin letters in Khmer — is no help)
+            if len(src) < 2 or not tgt or not foreign_script(src, lang) \
+                    or self._wrong_script(p, tgt, src):
+                continue
+            pat = r"\s*".join(re.escape(ch) for ch in src if not ch.isspace())
+            text = re.sub(pat, tgt, text)
+        return text
+
     def _fix_wrong_script(self, p: DubProject, cancel, tries: int = 2) -> int:
         """Re-translate lines whose translation mixes in another script
         (e.g. Thai vowels inside Khmer words, leftover Chinese, or English
         words a Khmer voice cannot read) — TTS would read them wrongly.
-        Returns how many lines were fixed."""
-        bad = [i for i, ln in enumerate(p.lines)
-               if ln.text and not self._hand_edited(ln)
-               and self._wrong_script(p, ln.text, ln.source)]
+        Glossary names are put right first (no AI); the rest go to the AI
+        in batches of 20, a few at a time — all at once, 418 lines did not
+        fit one answer: two whole tries were lost, and 98 lines stayed
+        Chinese (26 Nov). Returns how many lines were fixed."""
+        fixed = 0
+        bad = []
+        for i, ln in enumerate(p.lines):
+            if not ln.text or self._hand_edited(ln) \
+                    or not self._wrong_script(p, ln.text, ln.source):
+                continue
+            t = self._glossary_names(p, ln.text)
+            if t != ln.text and not self._wrong_script(p, t, ln.source):
+                ln.text = t
+                fixed += 1
+            else:
+                bad.append(i)
         tgt = _lang_name(p.options.target_lang)
         extra = (f"Write every word in {tgt} script only: transliterate names, "
                  "brands and English words by their sound; no Latin letters.")
-        fixed = 0
         for _attempt in range(tries):
             if not bad:
                 break
             _check_cancel(cancel)
             drafts = [l.text for l in p.lines]
-            words = sorted({w for i in bad for w in re.findall(r"[A-Za-z]{3,}", p.lines[i].text)
-                            if w.lower() not in p.lines[i].source.lower()})
-            named = (f" These words must be written in {tgt} letters: "
-                     + ", ".join(words) + ".") if words else ""
-            out = self._translate_batch(p, bad, drafts, cancel, extra=extra + named)
+
+            def redo(chunk: list[int]) -> list[str]:
+                words = sorted({w for i in chunk
+                                for w in re.findall(r"[A-Za-z]{3,}", p.lines[i].text)
+                                if w.lower() not in p.lines[i].source.lower()})
+                named = (f" These words must be written in {tgt} letters: "
+                         + ", ".join(words) + ".") if words else ""
+                return self._translate_batch(p, chunk, drafts, cancel, extra=extra + named)
+
+            chunks = [bad[b:b + 20] for b in range(0, len(bad), 20)]
+            outs = self._parallel(chunks, redo, cancel)
             still = []
-            for i, t in zip(bad, out):
-                if t and not self._wrong_script(p, t, p.lines[i].source):
-                    p.lines[i].text = t.strip()
-                    fixed += 1
-                else:
-                    still.append(i)
+            for chunk, out in zip(chunks, outs):
+                for i, t in zip(chunk, out):
+                    t = self._glossary_names(p, (t or "").strip())
+                    if t and not self._wrong_script(p, t, p.lines[i].source):
+                        p.lines[i].text = t
+                        fixed += 1
+                    else:
+                        still.append(i)
             bad = still
         if bad:
             # the voice skips or garbles those words: a person must look
@@ -4264,7 +4411,7 @@ class DubEngine:
             try:
                 res = self.ai.chat(
                     feature="translate_polish", json_mode=True, temperature=0.2,
-                    max_tokens=6000, cancel=cancel, system=system,
+                    max_tokens=max(6000, 300 * len(todo)), cancel=cancel, system=system,
                     messages=[{"role": "user", "content":
                                f"{header}\n\nLines:\n{body}\n\nReturn the JSON now."}])
                 data = extract_json(res.text)
@@ -4340,8 +4487,8 @@ class DubEngine:
             with lock:
                 p.save()
 
-        # a few batches at a time (_AI_WORKERS): each line is its own
-        self._parallel([idx[b0:b0 + 20] for b0 in range(0, len(idx), 20)],
+        # a few batches at a time (_ai_workers()): each line is its own
+        self._parallel([idx[b0:b0 + _TR_BATCH] for b0 in range(0, len(idx), _TR_BATCH)],
                        check, cancel)
         if fixed[0]:
             LOG_BUS.publish(f"[dub] meaning check rewrote {fixed[0]} of {len(idx)} lines")
@@ -4585,18 +4732,22 @@ class DubEngine:
             fallback=[drafts[i] for i in idx], cancel=cancel,
             sources=[p.lines[i].source for i in idx], names=self._speaker_names(p))
 
-    @staticmethod
-    def _parallel(items: list, fn, cancel, say=None) -> list:
-        """fn(item) for every item, up to _AI_WORKERS at a time (each asks the
-        AI on its own), the results in the items' order. A failure stops the
-        items not started yet (the finished ones keep what they saved) and is
-        raised, the first real one before a Cancel it caused. `say(done,
-        item)`: progress, called from this thread only, with the number of
-        items finished and the next item."""
+    def _ai_workers(self) -> int:
+        """How many AI batches go at once: Settings → Feature routing →
+        "AI batches at once" (ai.batches_at_once), 3 when not set."""
+        return ai_batches_at_once(self.config)
+
+    def _parallel(self, items: list, fn, cancel, say=None) -> list:
+        """fn(item) for every item, up to _ai_workers() at a time (each asks
+        the AI on its own), the results in the items' order. A failure stops
+        the items not started yet (the finished ones keep what they saved)
+        and is raised, the first real one before a Cancel it caused.
+        `say(done, item)`: progress, called from this thread only, with the
+        number of items finished and the next item."""
         items = list(items)
         if not items:
             return []
-        workers = min(_AI_WORKERS, len(items))
+        workers = min(self._ai_workers(), len(items))
         if workers <= 1:
             out = []
             for k, item in enumerate(items):
@@ -4664,6 +4815,14 @@ class DubEngine:
         def clean(t: str, k: int) -> str:
             t = _clean_line(t)
             src = sources[k] if sources and k < len(sources) else ""
+            # the original echoed before the answer, as the context shows the
+            # lines before ("谁知道他会变成这样 -> នរណាដឹង…"): the answer only
+            m = re.match(r"^(.+?)\s*(?:->|=>|→)\s*(.+)$", t)
+            if m and src:
+                left = re.sub(r"[\W_]+", "", m.group(1))
+                whole = re.sub(r"[\W_]+", "", src)
+                if left and (left in whole or whole in left):
+                    t = m.group(2).strip()
             if not re.match(r"\s*[\d០-៩]", src):
                 t = re.sub(r"^\s*\d{1,4}\s*[.)]\s+", "", t)
             return strip_speaker_name(t, src, names) if names else t
@@ -4674,7 +4833,8 @@ class DubEngine:
                                messages=[{"role": "user", "content": prompt}],
                                system=system,
                                temperature=0.4 if attempt == 0 else 0.1,
-                               max_tokens=6000, cancel=cancel)
+                               max_tokens=max(6000, _ANSWER_TOKENS_PER_LINE * n),
+                               cancel=cancel)
             parsed = _parse_numbered_list(res.text, n)
             if parsed is not None:
                 return [clean(t, k) or f for k, (t, f) in enumerate(zip(parsed, fallback))]
@@ -4751,7 +4911,7 @@ class DubEngine:
                 kept = {i: p.lines[i].text for i in far}
                 squeezed = self._ai_shorten(p, {i: p.max_chars(i) for i in far}, cancel,
                                             condense=True)
-                if squeezed and p.options.quality == "high":
+                if squeezed and p.options.quality in _REVIEWED:
                     self._check_meaning(p, squeezed, cancel, shortened=True, cut=cuts,
                                         uncut=kept)
                     for i in self.meaning_refused & set(squeezed):
@@ -4760,7 +4920,7 @@ class DubEngine:
                 condensed = len(squeezed)
             reworded_only = sorted(set(changed) - set(squeezed))
             changed = sorted(set(changed) | set(squeezed))
-            if reworded_only and p.options.quality == "high":
+            if reworded_only and p.options.quality in _REVIEWED:
                 _emit(progress, 0.6, "Checking the meaning of the reworded lines")
                 meant = self._check_meaning(p, reworded_only, cancel, shortened=True)
         # 4. what is still longer than the comfortable speed allows is spoken
@@ -5190,7 +5350,7 @@ class DubEngine:
                     raise    # stop: a later run does this pass
                 log.warning("Shorten pass failed (%s)", exc)
 
-        # a few chunks at a time (_AI_WORKERS): each line is its own
+        # a few chunks at a time (_ai_workers()): each line is its own
         self._parallel([idx[b0:b0 + 25] for b0 in range(0, len(idx), 25)],
                        shorten, cancel)
         return changed
@@ -5304,6 +5464,20 @@ class DubEngine:
         lock = threading.Lock()
         errors: dict[int, str] = {}
         waiter = cancel if cancel is not None else threading.Event()
+        # a line still in another language after the translation's repair
+        # tries (27 Nov: Thai or Chinese left in 12 of 5,632 Khmer lines) is
+        # not voiced: the voice cannot read it, so it keeps the original
+        # voice (your choice, 27 Nov). A line you typed yourself is voiced.
+        other_lang = {i for i, ln in enumerate(p.lines)
+                      if ln.text.strip() and not self._hand_edited(ln)
+                      and self._wrong_script(p, ln.text, ln.source)}
+        for i in other_lang:
+            p.lines[i].tts_key = ""
+            p.lines[i].review = p.lines[i].review or "foreign_script"
+        if other_lang:
+            LOG_BUS.publish(f"[dub] {len(other_lang)} lines are still in another language: "
+                            f"they keep the original voice "
+                            f"({', '.join(str(i + 1) for i in sorted(other_lang)[:20])})")
 
         def raw_path(i: int) -> str:
             return p.sub("tts", f"raw_{i:05d}.wav")
@@ -5312,7 +5486,7 @@ class DubEngine:
             if cancel is not None and cancel.is_set():
                 return
             ln = p.lines[i]
-            if not ln.text.strip():
+            if not ln.text.strip() or i in other_lang:
                 return
             key = self._line_key(p, ln)
             if ln.tts_key == key and os.path.isfile(raw_path(i)):
@@ -5332,7 +5506,9 @@ class DubEngine:
                         ln.tts_key = ""
                         log.warning("line %d TTS attempt %d failed: %s", i + 1,
                                     attempt + 1, errors[i])
-                        if waiter.wait(wait):
+                        # (no wait after the last try: the line is tried
+                        # again later anyway)
+                        if attempt + 1 < len(waits) and waiter.wait(wait):
                             return
             if not count:
                 return
@@ -5357,7 +5533,10 @@ class DubEngine:
 
         def measure(indexes) -> None:
             for i in indexes:
-                if i not in errors and p.lines[i].text.strip() and os.path.isfile(raw_path(i)):
+                # (a line in another language may have a voice file from
+                # before: it is not used)
+                if i not in errors and i not in other_lang and p.lines[i].text.strip() \
+                        and os.path.isfile(raw_path(i)):
                     raw = ap._read_wav_as_int16_mono(raw_path(i), sr, cancel=cancel)
                     floor_of[i] = ap.noise_floor_db(raw, sr)
                     speech[i] = _trim_silence(raw, sr)
@@ -5371,15 +5550,31 @@ class DubEngine:
             # its voices were done). Whether a line is too long depends only
             # on the lines before it, so these are the lines the step would
             # pick anyway.
-            with ThreadPoolExecutor(max_workers=workers) as ex:
+            # (a line tried again has a thread of its own: in `ex` it would
+            # wait behind every line not voiced yet)
+            with ThreadPoolExecutor(max_workers=workers) as ex, \
+                    ThreadPoolExecutor(max_workers=1) as again:
                 futures = [ex.submit(job, i) for i in range(n)]
+                resent: dict[int, int] = {}
                 try:
                     ready = scanned = 0
                     while True:
-                        # lines voiced in a row from the start (a failed one
-                        # waits for its retry: the lines after it are checked
-                        # at the end)
-                        while ready < n and futures[ready].done() and ready not in errors:
+                        # lines voiced in a row from the start. A failed one
+                        # is tried again at once, a few times: while it waits
+                        # no line after it is checked (on 27 Nov Edge turned
+                        # down ~half the requests, line 363 failed 3 times,
+                        # and all the rewording waited for the end). One that
+                        # still fails is passed over (Chinese left in it is
+                        # never voiced): without it the lines after it can
+                        # only seem shorter, and the check after the voicing
+                        # finds the ones missed
+                        while ready < n and futures[ready].done():
+                            if ready in errors and not waiter.is_set() \
+                                    and resent.get(ready, 0) < _TTS_RESENDS:
+                                resent[ready] = resent.get(ready, 0) + 1
+                                futures[ready] = again.submit(job, ready, False,
+                                                              (3.0, 6.0, 12.0))
+                                break
                             ready += 1
                         finished = all(f.done() for f in futures)
                         if ready - scanned >= _REWORD_EVERY or (finished and ready > scanned):
@@ -5393,7 +5588,7 @@ class DubEngine:
                                 _emit(progress, 0.85 * done_n[0] / max(1, n),
                                       f"Rewording {len(found)} lines that are too long")
                                 got = self._ai_shorten(p, found, cancel)
-                                if got and p.options.quality == "high":
+                                if got and p.options.quality in _REVIEWED:
                                     self._check_meaning(p, got, cancel, shortened=True)
                                 early += got
                         if finished or waiter.wait(0.3):
@@ -5405,21 +5600,41 @@ class DubEngine:
         else:
             run(range(n))
         _check_cancel(cancel)
-        # Edge TTS fails in bursts ("No audio was received": ~30% of requests
-        # for minutes at a time, at any concurrency). Failed lines get more
-        # tries spread over ~90 s: each round waits once, then tries every
-        # failed line once, so the wait does not grow with their number.
-        for wait in (3.0, 6.0, 12.0, 24.0, 48.0):
-            if not errors:
-                break
+        # Edge TTS fails in bursts ("No audio was received"): ~30% of requests
+        # for minutes at a time, and on 27 Nov 30-58% for hours, at any
+        # concurrency (one at a time or 20 at once failed alike), some lines
+        # 3-4 times in a row; every try has its own chance. Each round waits
+        # once, then tries every failed line once, all voices at work; the
+        # rounds go on while they still voice lines (5 rounds left 359 of
+        # 5,632 lines to be tried again, some of them ending in the original
+        # voice), and stop after 3 rounds that voice none — the service is
+        # down, or the line is one the voice cannot read (Chinese left in it)
+        rounds = idle = 0
+        give_up = time.monotonic() + _TTS_RETRY_S
+        while errors and idle < 3 and time.monotonic() < give_up:
+            wait = (3.0, 6.0, 12.0, 20.0)[min(rounds, 3)]
             LOG_BUS.publish(f"[dub] {len(errors)} lines not voiced yet; the voice service "
                             f"is dropping requests — trying again in {wait:.0f} s")
+            _emit(progress, 0.85, f"Voicing again {len(errors)} lines the voice service "
+                                  f"turned down")
             if waiter.wait(wait):
                 _check_cancel(cancel)
-            for i in sorted(errors):
-                job(i, count=False, waits=(0.0,))
+            before = len(errors)
+            todo = sorted(errors)
+            if workers > 1 and len(todo) > 1:
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    list(ex.map(lambda i: job(i, False, (0.0,)), todo))
+            else:
+                for i in todo:
+                    job(i, count=False, waits=(0.0,))
             _check_cancel(cancel)
-        if errors and len(errors) >= sum(1 for l in p.lines if l.text.strip()):
+            rounds += 1
+            idle = 0 if len(errors) < before else idle + 1
+        if errors:
+            log.warning("%d lines could not be voiced after %d more rounds: %s",
+                        len(errors), rounds, [i + 1 for i in sorted(errors)][:40])
+        if errors and len(errors) >= sum(1 for i, l in enumerate(p.lines)
+                                         if l.text.strip() and i not in other_lang):
             first = next(iter(errors.values()))
             raise AppError(f"Every line failed to synthesize: {first}",
                            f"ការបង្កើតសំឡេងបរាជ័យគ្រប់ជួរ៖ {first}")
@@ -5438,7 +5653,7 @@ class DubEngine:
                 if targets:
                     _emit(progress, 0.86, f"Rewording {len(targets)} lines that are too long")
                     later = self._ai_shorten(p, targets, cancel)
-                    if later and p.options.quality == "high":
+                    if later and p.options.quality in _REVIEWED:
                         self._check_meaning(p, later, cancel, shortened=True)
                     changed = sorted(set(changed) | set(later))
                 if changed:
@@ -5467,7 +5682,7 @@ class DubEngine:
                           if p.options.allow_cuts else
                           f"Tightening {len(still)} lines still too long")
                     cut = self._ai_shorten(p, still, cancel, condense=True, rooms=rooms)
-                    if cut and p.options.quality == "high":
+                    if cut and p.options.quality in _REVIEWED:
                         self._check_meaning(p, cut, cancel, shortened=True,
                                             cut=p.options.allow_cuts, uncut=kept_text)
                         for i in self.meaning_refused & set(cut):
@@ -5499,6 +5714,10 @@ class DubEngine:
             if orig.size:
                 speech[i] = ap.smooth_line(orig, sr)
                 kept += 1
+        for i in sorted(other_lang):
+            orig = self._original_voice(p, i, sr, cancel)
+            if orig.size:
+                speech[i] = ap.smooth_line(orig, sr)
         # place every line on the timeline: never two at once
         _emit(progress, 0.9, "Placing lines on the timeline")
         total = max(p.duration, max((l.end for l in p.lines), default=0) + 2)
@@ -5508,6 +5727,8 @@ class DubEngine:
             applied)
         for i in errors:
             p.lines[i].status = "failed"
+        for i in other_lang:
+            p.lines[i].status = "original"
         p.voice_track = p.sub("audio", "voice_track.wav")
         ap._write_wav_int16(p.voice_track,
                             np.clip(buf, -32768, 32767).astype(np.int16), sr)
@@ -5517,7 +5738,9 @@ class DubEngine:
                         + ("removing hiss" if noisy else "clean, no denoise needed"))
         _emit(progress, 0.97, "Cleaning up the voices")
         ap.polish_voice(p.voice_track, p.voice_track, denoise=noisy, cancel=cancel)
-        note = f"{n - len(errors)}/{n} lines voiced"
+        note = f"{n - len(errors) - len(other_lang)}/{n} lines voiced"
+        if other_lang:
+            note += f"; {len(other_lang)} in another language kept the original voice"
         if shortened:
             note += f"; {shortened} shortened to fit"
         # how fast the voice had to go (what the user hears), not how many
@@ -6181,6 +6404,14 @@ if __name__ == "__main__":
     got = se._numbered("translate_draft", "sys", "hdr", ["[A] Hi", "[A] 4 3"],
                        ["Hi", "4 3"], None, sources=["Hi", "4 3"])
     expect(got == ["សួស្តី", "4 3"], f"doubled list number stripped, countdown kept ({got})")
+    # the original echoed before the answer (27 Nov: "谁知道他会变成这样 -> នរណា…")
+    se = DubEngine(ai=_StubAI("1. 谁知道他会变成这样 -> នរណាដឹងថាគាត់នឹងក្លាយជាបែបនេះ\n"
+                              "2. ធ្វើ A -> B"), config=None)
+    got = se._numbered("translate_draft", "sys", "hdr", ["[A] 谁知道他会变成这样", "[A] 做 A"],
+                       ["x", "y"], None, sources=["谁知道他会变成这样", "做 A"])
+    expect(got == ["នរណាដឹងថាគាត់នឹងក្លាយជាបែបនេះ", "ធ្វើ A -> B"],
+           f"an echoed original before '->' is dropped; an arrow of the answer stays ({got})")
+
 
     # clustering: two synthetic voices (100 Hz vs 220 Hz harmonics)
     sr = 16000
@@ -6248,6 +6479,35 @@ if __name__ == "__main__":
            and foreign_script("ម៉ាក់苏", "km") and not foreign_script("妈妈", "zh")
            and foreign_script("ママ", "zh"), "foreign script check")
     expect(_clean_line("ORIGINAL: x || DRAFT: y") == "y", "strip review echo")
+    # Chinese left in Khmer lines (27 Nov, a 3 h 40 min drama: 381 drafts)
+    gp = DubProject(os.path.join(tmp, "gp.mp4"), os.path.join(tmp, "gp"),
+                    DubOptions(target_lang="km"))
+    gp.src_lang = "zh"
+    gp.glossary = [GlossaryTerm("族长", "មេកុលសម្ព័ន្ធ"), GlossaryTerm("顾明", "គូ មីង"),
+                   GlossaryTerm("萧尘", "ស៊ាវ ឆឺន"), GlossaryTerm("系统", "system")]
+    ge = DubEngine(ai=None, config=None)
+    expect(ge._glossary_names(gp, "គាត់ធ្វើជាប្រធាន族长") == "គាត់ធ្វើជាប្រធានមេកុលសម្ព័ន្ធ"
+           and ge._glossary_names(gp, "បើអាចទាញយក顾 明មក") == "បើអាចទាញយកគូ មីងមក"
+           and ge._glossary_names(gp, "ប្រព័ន្ធ系统") == "ប្រព័ន្ធ系统"
+           and ge._glossary_names(gp, "សួស្តី") == "សួស្តី",
+           "a Glossary name left in Chinese is written as the Glossary says (spaces "
+           "between its letters too; never a target in Latin letters)")
+    gp.lines = [DubLine(k, k + 1, f"第{k}句话", "", "S1") for k in range(45)]
+    for k, ln in enumerate(gp.lines):
+        ln.text = (f"ខ្ញុំ 族长 {k}" if k % 3 == 0 else f"第{k}句话")   # name / original left
+    sizes: list[int] = []
+
+    def _redo(p_, idx, drafts, cancel, extra=""):
+        sizes.append(len(idx))
+        return [f"ប្រយោគ {i}" for i in idx]
+
+    ge._translate_batch = _redo
+    n_fixed = ge._fix_wrong_script(gp, None)
+    expect(n_fixed == 45 and not any(foreign_script(ln.text, "km") for ln in gp.lines)
+           and gp.lines[0].text == "ខ្ញុំ មេកុលសម្ព័ន្ធ 0" and sizes and max(sizes) <= 20
+           and sum(sizes) == 30,
+           f"wrong script: 15 lines put right by the Glossary (no AI), 30 sent to the AI "
+           f"in batches of at most 20 ({sizes}), never all at once")
     expect(km_spelling("ខ្ញុំលឺ ពន្លឺភ្លឺ លឺទេ?") == "ខ្ញុំឮ ពន្លឺភ្លឺ ឮទេ?"
            and km_spelling("តៃលឺលឺ", ["តៃលឺ"]) == "តៃលឺឮ"
            and km_spelling("ស្លាបមាន់ហិរៗ ហិរញ្ញវត្ថុ") == "ស្លាបមាន់ហឹរៗ ហិរញ្ញវត្ថុ",
@@ -6764,8 +7024,9 @@ if __name__ == "__main__":
            f"Transcribe only runs the tasks without AI, then stops ({ran})")
 
     # a moved video finds its earlier dub (temp projects folder)
-    _real_projects_dir = projects_dir
+    _real_projects_dir, _real_project_roots = projects_dir, project_roots
     projects_dir = lambda: Path(tmp) / "projects"           # noqa: E731
+    project_roots = lambda: [projects_dir()]                # noqa: E731 (never the user's)
     old_v = os.path.join(tmp, "old place", "Drama EP1.mp4")   # no longer there
     new_v = os.path.join(tmp, "new place", "Drama EP1.mp4")
     os.makedirs(os.path.dirname(new_v))
@@ -6797,7 +7058,7 @@ if __name__ == "__main__":
            "relinked: the dubbed video that moved along is found next to it")
     with mock.patch.object(ap, "get_duration", lambda v: 61.4):
         expect(find_moved_project(new_v) == "", "a relinked project is not offered again")
-    projects_dir = _real_projects_dir
+    projects_dir, project_roots = _real_projects_dir, _real_project_roots
     rc.add_keys("openrouter", ["or-test"])
     rc.set_route("translate_draft", Route(provider="custom", model="google/gemini-2.5-flash"))
     rc.set_route("translate_polish", Route(provider="openrouter", model="google/gemini-2.5-flash"))
@@ -7247,6 +7508,44 @@ if __name__ == "__main__":
     expect(fb is not None and fb.shape == (98, 80) and abs(float(fb.mean())) < 1e-3,
            f"voice-print features ({None if fb is None else fb.shape})")
     expect(_squeeze(1.3) == 1.3, "speech is never sped up beyond max_tempo")
+
+    # #52 / #55 (30 Nov): 50 lines a request; "balanced" checks the meaning
+    # only of the lines the review changed
+    for qual in ("high", "balanced", "fast"):
+        bq = DubProject(os.path.join(tmp, "bq.mp4"), os.path.join(tmp, f"bq_{qual}"),
+                        DubOptions(target_lang="km", quality=qual, use_tm=False))
+        bq.lines = [DubLine(i, i + 0.9, f"源{i}", "", "S1") for i in range(120)]
+        sizes: list[tuple[str, int]] = []
+        checked: list[list[int]] = []
+        be = DubEngine(ai=_StubAI(*(['{"rows": []}'] * 10)), config=None)
+
+        def fake_numbered(feature, system, header, items, fallback, cancel,
+                          sources=None, names=None, _s=sizes):
+            _s.append((feature, len(items)))
+            if feature == "translate_draft":
+                return [f"ជួរ{k}" for k in range(len(items))]
+            return [f"ជួរថ្មី{k}" if k % 4 == 0 else f for k, f in enumerate(fallback)]
+
+        be._numbered = fake_numbered
+        be._check_meaning = lambda p, idx, cancel, *a, _c=checked, **k: _c.append(list(idx)) or 0
+        be._fix_numbers = lambda p, idx, cancel, *a, **k: (0, 0)
+        be._step_translate(bq, None, None)
+        drafts_n = [n for f, n in sizes if f == "translate_draft"]
+        reviews_n = [n for f, n in sizes if f != "translate_draft"]
+        if qual == "fast":
+            expect(drafts_n == [50, 50, 20] and not reviews_n and not checked,
+                   f"fast: 50 lines a request, no review, no meaning check ({sizes})")
+        elif qual == "high":
+            expect(drafts_n == [50, 50, 20] and reviews_n == [50, 50, 20]
+                   and checked and len(checked[0]) == 120,
+                   f"best: 50 lines a request, every line's meaning checked "
+                   f"({drafts_n}, {reviews_n}, {[len(c) for c in checked]})")
+        else:
+            changed = [i for i, ln in enumerate(bq.lines) if ln.text.startswith("ជួរថ្មី")]
+            expect(reviews_n == [50, 50, 20] and checked and checked[0] == changed
+                   and 0 < len(changed) < 120,
+                   f"balanced: the meaning checked only on the {len(changed)} lines the "
+                   f"review changed ({[len(c) for c in checked]})")
 
     shutil.rmtree(tmp, ignore_errors=True)
     print("FAIL" if failures else "PASS")

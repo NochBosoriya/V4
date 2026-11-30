@@ -21,12 +21,38 @@ PRESSED = "#1c2129"
 DISABLED_TEXT = "#484f58"
 SELECTION = "#1f6feb"
 
+
+# Translucent tints are written "#RRGGBBAA" (as the engines and PIL read
+# them), but Qt reads an 8-digit "#…" as #AARRGGBB: the Dub Lines table's
+# "blue" (voiced with the other gender) showed green and its "yellow" (to
+# check) purple-red, until 2026-11-27. Give Qt these instead:
+def rgba(hex_rgba: str):
+    """QColor of "#RRGGBBAA" (or "#RRGGBB")."""
+    from PySide6.QtGui import QColor
+    h = hex_rgba.lstrip("#")
+    if len(h) == 8:
+        return QColor(int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), int(h[6:8], 16))
+    return QColor(hex_rgba)
+
+
+def css_rgba(hex_rgba: str) -> str:
+    """'rgba(r, g, b, a)' of "#RRGGBBAA" for a style sheet."""
+    h = hex_rgba.lstrip("#")
+    if len(h) == 8:
+        return (f"rgba({int(h[0:2], 16)}, {int(h[2:4], 16)}, {int(h[4:6], 16)}, "
+                f"{int(h[6:8], 16)})")
+    return hex_rgba
+
+# Khmer in the interface: Windows' own "Khmer UI" (made for menus and
+# buttons; on every Windows since 8) before Kantumruy Pro, whose joined វា
+# looks like ភ at 9.5 pt — វាសនា read like ភសនា (TODO #39, 2026-11-27).
+# The fonts of videos and posters are not changed.
 QSS: str = f"""
 /* ============ base ============ */
 QWidget {{
     background-color: {BG};
     color: {TEXT};
-    font-family: "Segoe UI", "Kantumruy Pro", "Khmer OS", sans-serif;
+    font-family: "Segoe UI", "Khmer UI", "Kantumruy Pro", "Khmer OS", sans-serif;
     font-size: 9.5pt;
     selection-background-color: {SELECTION};
     selection-color: #ffffff;

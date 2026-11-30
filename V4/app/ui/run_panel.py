@@ -185,11 +185,20 @@ class RunPanel(QFrame):
         self.cancel_btn = QPushButton(tr("common.cancel", "Cancel"))
         self.cancel_btn.clicked.connect(self._on_cancel)
 
+        # the buttons beside the title while there is room; under it (and
+        # wrapping) on a narrow panel — in Khmer at a 1100 px window they ran
+        # off the right edge, Continue / Cancel with them (_place_buttons)
+        from app.ui.widgets import FlowLayout
+        self._btn_box = QWidget()
+        self._btn_box.setObjectName("clear")        # transparent (the panel's colour)
+        flow = FlowLayout(self._btn_box, spacing=8, right=True)
+        for b in self._all_buttons():
+            flow.addWidget(b)
         top = QHBoxLayout()                 # the title and the buttons on one row
         top.setSpacing(8)
         top.addWidget(self.title, 1)
-        for b in self._all_buttons():
-            top.addWidget(b, 0, Qt.AlignmentFlag.AlignTop)
+        top.addWidget(self._btn_box, 0, Qt.AlignmentFlag.AlignTop)
+        self._top, self._btns_below = top, False
         mid = QHBoxLayout()                 # the bar, its % and the time
         mid.setSpacing(10)
         mid.addWidget(self.bar, 1)
@@ -201,6 +210,7 @@ class RunPanel(QFrame):
         col.addLayout(mid)
         col.addWidget(self.detail)
         col.addWidget(self.path_lbl)
+        self._col = col
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 10, 14, 10)
         lay.setSpacing(12)
@@ -238,6 +248,32 @@ class RunPanel(QFrame):
             b.setVisible(b in shown)
             b.setEnabled(True)
         self.cont_btn.setText(tr("dub.run.continue", "Continue"))   # set_stopped may rename it
+        # (after the caller has set the buttons' texts)
+        QTimer.singleShot(0, self._place_buttons)
+
+    _TITLE_ROOM = 200      # the title keeps at least this much beside the buttons
+
+    def _place_buttons(self) -> None:
+        """The buttons beside the title, or under it when they would leave
+        the title less than _TITLE_ROOM (they wrap there if need be)."""
+        try:
+            shown = [b for b in self._all_buttons() if not b.isHidden()]
+        except RuntimeError:            # the panel is gone
+            return
+        m = self.layout().contentsMargins()
+        inner = (self.width() - m.left() - m.right() - self.icon.width()
+                 - self.layout().spacing())
+        need = sum(b.sizeHint().width() for b in shown) + 8 * max(0, len(shown) - 1)
+        below = bool(shown) and inner - need < self._TITLE_ROOM
+        if below == self._btns_below:
+            return
+        self._btns_below = below
+        if below:
+            self._top.removeWidget(self._btn_box)
+            self._col.insertWidget(1, self._btn_box)
+        else:
+            self._col.removeWidget(self._btn_box)
+            self._top.addWidget(self._btn_box, 0, Qt.AlignmentFlag.AlignTop)
 
     def _set(self, state: str, title: str, detail: str = "", look: str = "") -> None:
         self.state = state
@@ -389,6 +425,7 @@ class RunPanel(QFrame):
     def resizeEvent(self, ev):  # noqa: N802 (Qt override)
         super().resizeEvent(ev)
         self._elide_path()
+        self._place_buttons()
 
     def reset(self) -> None:
         self._stop_clock()
@@ -411,6 +448,7 @@ class RunPanel(QFrame):
         """After a language switch (the texts themselves are converted by
         app.ui.retranslate): the time line is rebuilt."""
         self._tick()
+        QTimer.singleShot(0, self._place_buttons)     # the buttons' widths changed
 
     # -- time ---------------------------------------------------------------
     def _stop_clock(self) -> None:

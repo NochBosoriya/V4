@@ -108,10 +108,80 @@ def locales_dir() -> Path:
     return app_root() / "app" / "locales"
 
 
+# Where projects are kept (Settings → Application settings → Projects folder):
+# a dub keeps its sound files there (a 3 h 40 min drama: about 7 GB), and the
+# app data folder is on C:, which was 98 % full on the user's PC (27 Nov).
+# Stored in its own small file, read here at every call: this module comes
+# before the settings database.
+_STORAGE_FILE = "storage.json"
+
+
+def _storage() -> dict:
+    try:
+        import json
+        d = json.loads((app_data_dir() / _STORAGE_FILE).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def default_projects_dir() -> Path:
+    return app_data_dir() / "projects"
+
+
 def projects_dir() -> Path:
-    p = app_data_dir() / "projects"
+    """The folder new projects go to: the one chosen in Settings, else the
+    app data folder's "projects" (also when the chosen drive is gone)."""
+    custom = str(_storage().get("projects_dir") or "").strip()
+    if custom:
+        p = Path(custom)
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+        except OSError:
+            pass                    # e.g. a USB drive not plugged in
+    p = default_projects_dir()
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def project_roots() -> list[Path]:
+    """Every folder that may hold projects, the current one first: projects
+    made before the folder was changed (and not moved) are still found."""
+    roots = [projects_dir()]
+    for old in [str(default_projects_dir()), *(_storage().get("older") or [])]:
+        q = Path(str(old))
+        same = {os.path.normcase(str(r.resolve())) for r in roots}
+        if q.is_dir() and os.path.normcase(str(q.resolve())) not in same:
+            roots.append(q)
+    return roots
+
+
+def project_file(name: str) -> Path:
+    """`name` in the projects folders: where it already is (made before the
+    folder was changed), else in the current folder."""
+    for root in project_roots():
+        if (root / name).is_file():
+            return root / name
+    return projects_dir() / name
+
+
+def set_projects_dir(folder: str) -> None:
+    """New projects go to `folder` ("" = the default); the folder used until
+    now is remembered so its projects are still found."""
+    import json
+    d = _storage()
+    was = str(projects_dir())
+    older = [o for o in (d.get("older") or []) if isinstance(o, str)]
+    if was and os.path.normcase(was) not in {os.path.normcase(o) for o in older}:
+        older.append(was)
+    folder = (folder or "").strip()
+    d["projects_dir"] = folder
+    d["older"] = [o for o in older if os.path.normcase(o) != os.path.normcase(folder)]
+    target = app_data_dir() / _STORAGE_FILE
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, target)
 
 
 def temp_dir() -> Path:

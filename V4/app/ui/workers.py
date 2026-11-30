@@ -42,6 +42,9 @@ class FnWorker(QThread):
         finished_ok(object)   -- the function's return value
         failed(str, str)      -- (english, khmer) error messages
         cancelled()           -- the operation raised CancelledError
+
+    ``error`` is the exception it failed with (set before ``failed``), for a
+    handler that needs more than the words (e.g. ``fail_kind``).
     """
 
     progress = Signal(float, str)
@@ -55,6 +58,7 @@ class FnWorker(QThread):
         self._args = args
         self._kwargs = dict(kwargs)
         self._cancel_event = threading.Event()
+        self.error: BaseException | None = None
 
         if _accepts_kwarg(fn, "progress") and "progress" not in self._kwargs:
             self._kwargs["progress"] = self._emit_progress
@@ -91,9 +95,11 @@ class FnWorker(QThread):
             self.cancelled.emit()
         except AppError as e:
             log.error("worker failed: %s", e.en)
+            self.error = e
             self.failed.emit(e.en, e.km)
         except Exception as e:  # noqa: BLE001 - report anything to the UI
             log.exception("worker crashed: %r", e)
+            self.error = e
             self.failed.emit(repr(e), "")
         else:
             self.finished_ok.emit(result)

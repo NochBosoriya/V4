@@ -25,8 +25,10 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QSizePolicy,
     QStyle,
     QStyledItemDelegate,
@@ -450,6 +452,89 @@ class ClickLabel(QLabel):
         super().mousePressEvent(ev)
 
 
+class TileRow(QWidget):
+    """Tiles in one row, or two by two when one row does not fit: the four
+    hardware tiles held the Dub tab's task panel ~580 px wide in a 510 px
+    view (Khmer, 1100 px window), cutting its right edge off (2026-11-27)."""
+
+    def __init__(self, tiles: list, spacing: int = 10, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("clear")
+        self._tiles = list(tiles)
+        self._cols = 0
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setSpacing(spacing)
+        # the widget may get narrower than one row needs: it then goes 2 × 2
+        self._grid.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+        self._arrange(len(self._tiles))
+
+    def _one_row(self) -> int:
+        return (sum(t.minimumSizeHint().width() for t in self._tiles)
+                + self._grid.spacing() * (len(self._tiles) - 1))
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        w = (2 * max((t.minimumSizeHint().width() for t in self._tiles), default=0)
+             + self._grid.spacing())
+        return QSize(w, self._grid.minimumSize().height())
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(self._one_row(), self._grid.sizeHint().height())
+
+    def resizeEvent(self, ev) -> None:  # noqa: N802
+        super().resizeEvent(ev)
+        cols = len(self._tiles) if self.width() >= self._one_row() else 2
+        if cols != self._cols:
+            self._arrange(cols)
+
+    def _arrange(self, cols: int) -> None:
+        for t in self._tiles:
+            self._grid.removeWidget(t)
+        for i, t in enumerate(self._tiles):
+            self._grid.addWidget(t, i // cols, i % cols)
+        for c in range(len(self._tiles)):
+            self._grid.setColumnStretch(c, 1 if c < cols else 0)
+        self._cols = cols
+        self.updateGeometry()
+
+
+class ElidedLabel(QLabel):
+    """One line that ends in "…" when there is no room (the tooltip has it
+    all), so a long summary never holds its panel wide: the readiness
+    header's "10 of 12 ready · 1 must be fixed · 1 optional" made the Dub
+    tab's task panel 652 px wide in a 510 px view, cutting its right edge
+    (and the error panel's buttons) off (2026-11-27)."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None):
+        super().__init__(parent)
+        self._full = ""
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.setText(text)
+
+    def setText(self, text: str) -> None:  # noqa: N802 (Qt override)
+        self._full = text or ""
+        self.setToolTip(self._full)
+        self._fit()
+
+    def text(self) -> str:  # the whole text, not what fits
+        return self._full
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(0, super().minimumSizeHint().height())
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(self.fontMetrics().horizontalAdvance(self._full) + 4,
+                     super().sizeHint().height())
+
+    def resizeEvent(self, ev) -> None:  # noqa: N802
+        super().resizeEvent(ev)
+        self._fit()
+
+    def _fit(self) -> None:
+        QLabel.setText(self, self.fontMetrics().elidedText(
+            self._full, Qt.TextElideMode.ElideRight, max(0, self.width())))
+
+
 class SectionHeader(QWidget):
     """A section's title row: a fold arrow, an optional round state icon,
     the title, a dimmed summary and widgets on the right. Clicking the
@@ -475,7 +560,7 @@ class SectionHeader(QWidget):
         if foldable:
             self.title.setCursor(Qt.CursorShape.PointingHandCursor)
             self.title.clicked.connect(lambda: self.set_open(not self.open, user=True))
-        self.summary = QLabel("")
+        self.summary = ElidedLabel("")
         self.summary.setStyleSheet(f"color: {GREY};")
         self.right = QHBoxLayout()
         self.right.setSpacing(12)
@@ -485,8 +570,7 @@ class SectionHeader(QWidget):
         lay.addWidget(self.fold)
         lay.addWidget(self.state_icon)
         lay.addWidget(self.title)
-        lay.addWidget(self.summary)
-        lay.addStretch(1)
+        lay.addWidget(self.summary, 1)         # it takes the room left (and shortens)
         lay.addLayout(self.right)
         self.set_state("ok" if icon else "none")
         self._arrow()

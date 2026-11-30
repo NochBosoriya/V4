@@ -66,6 +66,7 @@ from app.core.i18n import pick, tr
 from app.core.logger import get_logger
 from app.core.paths import fonts_dir
 from app.ui.workers import FnWorker
+from app.ui import theme as _theme
 
 if TYPE_CHECKING:
     from app.ui.context import AppContext
@@ -653,7 +654,9 @@ class _ColorButton(QPushButton):
     def _pick(self):
         opts = QColorDialog.ColorDialogOption.ShowAlphaChannel if self._alpha \
             else QColorDialog.ColorDialogOption(0)
-        c = QColorDialog.getColor(QColor(self._color), self, "", opts)
+        # the colour is "#rrggbbaa" (PIL order): read it as such, or the
+        # dialog opens on another colour (Qt reads 8 digits as #aarrggbb)
+        c = QColorDialog.getColor(_theme.rgba(self._color), self, "", opts)
         if c.isValid():
             self._color = c.name(QColor.NameFormat.HexArgb) if self._alpha \
                 else c.name()

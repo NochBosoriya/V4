@@ -15,6 +15,7 @@ import json
 import re
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable
@@ -64,7 +65,17 @@ _RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504, 529}
 # Tried after a route's own model(s) when that model is retired, out of quota
 # or has no usable key. Per provider; override with "provider.<p>.fallback_models".
 _DEFAULT_FALLBACK_MODELS = {
-    "gemini": ["gemini-flash-latest", "gemini-flash-lite-latest"],
+    # gemini-3.1-flash-lite last (27 Nov): overnight it was the one model with
+    # free quota left, but only the draft route named it — the polish (and
+    # recap, poster) routes paused with "today's quota used up" instead.
+    # gemma-4-31b-it after it (#54, 30 Nov): its own free quota; on 50 lines
+    # of the user's drama its Khmer was as good as Flash-Lite's (better on
+    # some lines), line count right, valid JSON — but each answer took about
+    # 3.5 min (it always thinks; Google refuses a thinking setting for it)
+    # and "high demand" refused it 18 times: the last resort, so a dub goes
+    # on slowly instead of pausing until Google's reset
+    "gemini": ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-3.1-flash-lite",
+               "gemma-4-31b-it"],
 }
 _MODEL_BLOCK_S = 3600        # model out of quota / retired: skip it this long
 # A Gemini key that used up its own quota on a model (each Google project has
@@ -73,6 +84,22 @@ _MODEL_BLOCK_S = 3600        # model out of quota / retired: skip it this long
 # held a dub up 35-41 s while 7 other keys were free; one key's daily quota
 # blocked the model for every key).
 _KEY_REST_DAY_S = 3600
+# Free Gemini's per-minute limits count for the whole Google project, every
+# key alike (AI Studio, 30 Nov: 3.5 Flash-Lite peaked at 17 of its 15 a
+# minute, 3.6 Flash at 11 of 5, while 3.5 Flash-Lite used 332 of its 500 a
+# day). Requests to one model are paced below them (setting ai.gemini_pace;
+# Google's own figure replaces these once a refusal names it).
+_PACE_LITE = 12         # Flash-Lite and Gemma: Google allows 15 a minute
+_PACE_FLASH = 4         # Flash and Pro: Google allows 5 a minute
+_PACE_OTHER = 8
+_PACE_WINDOW_S = 60.0   # Google's minute
+# A per-minute refusal — named, or Google's bare "Resource has been exhausted
+# (e.g. check quota)": every request to that model waits (longer while
+# refusals go on) instead of trying key after key. On 28 Nov 22:56 the app
+# set 35 keys aside for an hour in 35 s, one a second, as "daily quota used up".
+_HOLD_STEPS = (15.0, 30.0, 60.0, 120.0)
+_HOLD_MAX_S = 300.0     # one request waits this long at most for refusals to pass
+_SHORT_REST_S = 60.0    # the refused key itself rests this long on that model
 _TIMEOUT_BLOCK_S = 600       # model left a request unanswered: skip it this long
 _BUSY_BLOCK_S = 300          # model overloaded ("high demand", HTTP 503/529): skip it this long
 # How long to wait for an answer while another model could take over. Over
@@ -323,6 +350,85 @@ def _extract_error_message(body_text: str) -> str:
     return body_text.strip()[:500]
 
 
+def _gemini_quota(body_text: str) -> dict:
+    """What Google says about a Gemini 429: {"scope": "day" | "minute" | "",
+    "quota_id", "value", "model", "retry_s"}. A bare "Resource has been
+    exhausted (e.g. check quota)" names nothing (scope "", no quota_id): a
+    short limit — 384 of 1,282 such refusals (27-29 Nov) were followed by the
+    same key answering again the same day."""
+    out = {"scope": "", "quota_id": "", "value": 0, "model": "", "retry_s": 0.0}
+    try:
+        data = json.loads(body_text)
+    except ValueError:
+        data = None
+    details = []
+    if isinstance(data, dict) and isinstance(data.get("error"), dict):
+        details = data["error"].get("details") or []
+    for d in details if isinstance(details, list) else []:
+        if not isinstance(d, dict):
+            continue
+        kind = str(d.get("@type", "")).rsplit(".", 1)[-1]
+        if kind == "QuotaFailure":
+            for v in d.get("violations") or []:
+                if not isinstance(v, dict):
+                    continue
+                qid = str(v.get("quotaId") or v.get("quotaMetric") or "")
+                if not qid:
+                    continue
+                scope = "day" if "PerDay" in qid else "minute" if "PerMinute" in qid else ""
+                # the daily one wins when Google names both
+                if out["quota_id"] and out["scope"] == "day":
+                    continue
+                out["quota_id"], out["scope"] = qid, scope
+                try:
+                    out["value"] = int(float(v.get("quotaValue") or 0))
+                except (TypeError, ValueError):
+                    out["value"] = 0
+                dims = v.get("quotaDimensions") or {}
+                out["model"] = str(dims.get("model") or "") if isinstance(dims, dict) else ""
+        elif kind == "RetryInfo":
+            m = re.match(r"(\d+(?:\.\d+)?)s", str(d.get("retryDelay") or ""))
+            if m:
+                out["retry_s"] = float(m.group(1))
+    if not out["scope"]:
+        # older answers: only the words
+        out["scope"] = ("day" if "PerDay" in body_text else
+                        "minute" if "PerMinute" in body_text else "")
+    if not out["retry_s"]:
+        m = re.search(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', body_text)
+        out["retry_s"] = float(m.group(1)) if m else 0.0
+    return out
+
+
+def quota_words(exc: BaseException) -> tuple[str, str]:
+    """Google's own limit behind a Gemini 429, in words (en, km): "Google's
+    limit: 15 requests a minute on gemini-3.5-flash-lite", or that Google
+    named none (a short limit). ("", "") when it is no Gemini 429."""
+    if getattr(exc, "status_code", None) != 429 or getattr(exc, "provider", "") != "gemini":
+        return "", ""
+    qid = str(getattr(exc, "quota_id", "") or "")
+    value = int(getattr(exc, "quota_value", 0) or 0)
+    model = str(getattr(exc, "quota_model", "") or "")
+    if not qid:
+        return ("Google named no limit (a short limit: it passes within minutes).",
+                "Google មិនបានប្រាប់ដែនកំណត់ទេ (ដែនកំណត់ខ្លី៖ វាបាត់វិញក្នុងរយៈពេលពីរបីនាទី)។")
+    tokens = "Token" in qid
+    if "PerDay" in qid:
+        en_what, km_what = ("tokens a day", "token ក្នុងមួយថ្ងៃ") if tokens else \
+            ("requests a day", "សំណើក្នុងមួយថ្ងៃ")
+    elif "PerMinute" in qid:
+        en_what, km_what = ("tokens a minute", "token ក្នុងមួយនាទី") if tokens else \
+            ("requests a minute", "សំណើក្នុងមួយនាទី")
+    else:
+        en_what, km_what = qid, qid
+    on_en = f" on {model}" if model else ""
+    on_km = f" លើ {model}" if model else ""
+    if value:
+        return (f"Google's limit: {value} {en_what}{on_en}.",
+                f"ដែនកំណត់របស់ Google៖ {value} {km_what}{on_km}។")
+    return f"Google's limit: {en_what}{on_en}.", f"ដែនកំណត់របស់ Google៖ {km_what}{on_km}។"
+
+
 # finish_reason of a reply its model's provider blocked (OpenAI-style and
 # Gemini-style names, as OpenRouter passes them on)
 _BLOCKED_FINISH = {"content_filter", "safety", "prohibited_content", "blocklist",
@@ -540,7 +646,8 @@ def _day_rest_s(now: float | None = None) -> float:
 
 
 def _day_quota_error(provider: str, models: list[str],
-                     now: float | None = None) -> ProviderError:
+                     now: float | None = None,
+                     extra: tuple[str, str] = ("", "")) -> ProviderError:
     """Every model the task may use has had today's free quota used up (every
     key): say so, when it comes back, and what helps — instead of "out of
     credit". More keys only help when they come from other Google projects:
@@ -565,12 +672,14 @@ def _day_quota_error(provider: str, models: list[str],
             f"Google gives it back {when_en} (midnight in California): continue then. "
             f"Sooner: turn on billing for your keys' Google project, or pick other models in "
             f"Settings → Per-feature routing. More keys from the same Google project do not "
-            f"add quota: Google counts it per project."),
+            f"add quota: Google counts it per project."
+            + (f" {extra[0]}" if extra[0] else "")),
         km=(f"កូតាឥតគិតថ្លៃប្រចាំថ្ងៃរបស់ {name} បានប្រើអស់ហើយ លើម៉ូដែលទាំងអស់ដែលកិច្ចការនេះប្រើ "
             f"({names})។ Google ផ្ដល់កូតាវិញ {when_km} (ពាក់កណ្ដាលអធ្រាត្រនៅរដ្ឋកាលីហ្វ័រញ៉ា)៖ "
             f"សូមបន្តនៅពេលនោះ។ បើចង់បានលឿនជាងនេះ៖ សូមបើកការបង់ប្រាក់ (billing) សម្រាប់គម្រោង "
             f"Google នៃ key របស់អ្នក ឬជ្រើសម៉ូដែលផ្សេងនៅ ការកំណត់ → ការកំណត់ AI តាមមុខងារ។ "
-            f"key បន្ថែមពីគម្រោង Google ដដែលមិនបន្ថែមកូតាទេ៖ Google រាប់កូតាតាមគម្រោង។"),
+            f"key បន្ថែមពីគម្រោង Google ដដែលមិនបន្ថែមកូតាទេ៖ Google រាប់កូតាតាមគម្រោង។"
+            + (f" {extra[1]}" if extra[1] else "")),
         provider=provider, status_code=429, retryable=False)
     err.plain = True
     err.failure_kind = "day_quota"
@@ -705,13 +814,14 @@ class AIEngine:
                 provider=provider, status_code=resp.status_code, retryable=retryable,
             )
             if resp.status_code == 429:
-                # Gemini says which quota ran out (…PerMinute… / …PerDay…) and
-                # how long to wait (RetryInfo.retryDelay "37s")
-                exc.quota_scope = ("day" if "PerDay" in body else
-                                   "minute" if "PerMinute" in body else "")
-                m = re.search(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', body)
+                # Gemini says which quota ran out (…PerMinute… / …PerDay…), its
+                # size, and how long to wait (RetryInfo.retryDelay "37s")
+                q = _gemini_quota(body)
+                exc.quota_scope = q["scope"]
+                exc.quota_id, exc.quota_value, exc.quota_model = (
+                    q["quota_id"], q["value"], q["model"])
                 ra = resp.headers.get("Retry-After", "")
-                exc.retry_after = (float(m.group(1)) if m else
+                exc.retry_after = (q["retry_s"] if q["retry_s"] else
                                    float(ra) if ra.replace(".", "", 1).isdigit() else 0.0)
             raise exc
         try:
@@ -1111,7 +1221,10 @@ class AIEngine:
         # every key used up today's quota on these (for the pause's words)
         day_out: list[tuple[str, str]] = []
         busy_seen: list[tuple[str, str]] = []      # overloaded: waited out, then asked again
+        slow_seen: list[tuple[str, str]] = []      # no answer in _FALLBACK_READ_S: asked again
+        slow_retried: set[tuple[str, str]] = set()  # …with the full wait, once
         minute_seen: dict[tuple[str, str], float] = {}   # every key at its per-minute limit: free at
+        held: dict[tuple[str, str], float] = {}   # seconds waited on refusals, per model
         busy_round = 0
         busy_err: ProviderError | None = None      # this round's overload, if any
         while True:
@@ -1200,6 +1313,9 @@ class AIEngine:
                         continue    # this key's own limit on this model: the next key
                     # another model that could answer instead: don't wait minutes here
                     later = next((t for t in targets[ti + 1:] if pool.has_usable(t[0])), None)
+                    # within Google's free per-minute limit, and past a hold
+                    # after a refusal (#50, #51)
+                    self._pace_wait(prov, mdl, waiter)
                     self._tls.read_s = _FALLBACK_READ_S if later is not None else 0
                     try:
                         result = self._call_with_retries(
@@ -1223,6 +1339,14 @@ class AIEngine:
                             # skip it on the next calls too while it hangs
                             self._blocked_models[(prov, mdl)] = time.time() + _TIMEOUT_BLOCK_S
                             self._block_kind[(prov, mdl)] = "timeout"
+                            if later is not None and (prov, mdl) not in slow_retried:
+                                # given only _FALLBACK_READ_S because another
+                                # model could answer: if none does, it is
+                                # asked again with the full wait (27 Nov
+                                # 03:36 / 04:11: the only model with quota
+                                # left took over 90 s, the next one was out
+                                # of today's quota, and the dub paused)
+                                slow_seen.append((prov, mdl))
                             msg = (f"{prov}/{mdl} did not answer within {after} s — "
                                    + (f"trying {later[0]}/{later[1]}"
                                       if later is not None else "giving up; try again later or "
@@ -1251,17 +1375,40 @@ class AIEngine:
                         if kind == "key_quota":
                             wait_s = float(getattr(exc, "retry_after", 0) or 0)
                             scope = getattr(exc, "quota_scope", "")
-                            minute = scope != "day" and 0 < wait_s <= 65
-                            # a day's quota comes back at Google's reset (midnight
-                            # Pacific): not asked again before it; unclear: an hour
-                            rest_s = (wait_s + 1 if minute else
-                                      _day_rest_s() if scope == "day" else _KEY_REST_DAY_S)
+                            if scope == "day":
+                                # Google named the daily quota: it comes back at
+                                # Google's reset (midnight Pacific)
+                                self._key_rest[(prov, key, mdl)] = (
+                                    time.time() + _day_rest_s(), "day")
+                                log.info("%s key %s: daily quota used up on %s — the next key",
+                                         prov, _mask_key(key), mdl)
+                                continue    # the next key, same model
+                            # a per-minute limit, named or bare ("Resource has
+                            # been exhausted"): Google counts it for the whole
+                            # project, so the other keys are refused alike —
+                            # every request to this model waits, instead of
+                            # trying key after key (#50)
+                            self._learn_pace(prov, mdl, exc)
+                            hold = self._pace_refused(prov, mdl, wait_s if wait_s <= 120 else 0)
+                            # the key itself: Google's retryDelay, else a minute
                             self._key_rest[(prov, key, mdl)] = (
-                                time.time() + rest_s, "minute" if minute else "day")
-                            log.info("%s key %s: %s quota used up on %s — the next key",
-                                     prov, _mask_key(key), "per-minute" if minute else "daily",
-                                     mdl)
-                            continue    # the next key, same model
+                                time.time() + (hold if 0 < wait_s <= 120
+                                               else max(hold, _SHORT_REST_S)), "minute")
+                            held_s = held.get((prov, mdl), 0.0) + hold
+                            held[(prov, mdl)] = held_s
+                            log.info("%s key %s: refused on %s (per-minute limit%s) — "
+                                     "requests to it wait %.0f s", prov, _mask_key(key), mdl,
+                                     "" if getattr(exc, "quota_id", "") else ", named none",
+                                     hold)
+                            if held_s > _HOLD_MAX_S:
+                                msg = (f"{prov}/{mdl} kept refusing for "
+                                       f"{held_s / 60:.0f} min (Google's per-minute limit)"
+                                       + (f" — trying {later[0]}/{later[1]}"
+                                          if later is not None else ""))
+                                log.warning(msg)
+                                LOG_BUS.publish(f"[ai] {msg}")
+                                break
+                            continue    # after the wait: the next key, same model
                         if kind:
                             # retired or out of quota: other keys won't help
                             self._blocked_models[(prov, mdl)] = time.time() + _MODEL_BLOCK_S
@@ -1296,6 +1443,7 @@ class AIEngine:
                     finally:
                         self._tls.read_s = 0
                     # success
+                    self._pace_ok(prov, mdl)
                     text, in_t, out_t = result
                     try:
                         self.config.record_usage(prov, mdl, in_t, out_t)
@@ -1325,6 +1473,21 @@ class AIEngine:
                 log.info(msg)
                 LOG_BUS.publish(f"[ai] {msg}")
                 targets, held_back = held_back, []
+                continue
+            slow = [t for t in slow_seen if t not in slow_retried]
+            slow_seen = []
+            if slow:
+                # a model that was given only _FALLBACK_READ_S because another
+                # could answer, and none did: asked again with the full wait
+                for t in slow:
+                    self._blocked_models.pop(t, None)
+                    slow_retried.add(t)
+                msg = ("nothing else answered — asking "
+                       + ", ".join(f"{p}/{m}" for p, m in slow)
+                       + f" again, waiting up to {_HTTP_TIMEOUT[1]} s for the answer")
+                log.info(msg)
+                LOG_BUS.publish(f"[ai] {msg}")
+                targets = [t for t in attempts if t in slow]
                 continue
             now = time.time()
             soon = min(minute_seen.values()) if minute_seen else None
@@ -1387,7 +1550,9 @@ class AIEngine:
                 # refused the request or is retired): say that, and when it
                 # comes back — not "out of credit"
                 prov0 = day_out[0][0]
-                raise _day_quota_error(prov0, [m for p, m in day_out if p == prov0])
+                raise _day_quota_error(prov0, [m for p, m in day_out if p == prov0],
+                                       extra=quota_words(last_error) if last_error is not None
+                                       else ("", ""))
             if last_error is None and minute_seen:
                 # every key still resting from its per-minute limit, the
                 # wait allowance used: nothing was asked
@@ -1413,9 +1578,12 @@ class AIEngine:
                                     status_code=first_plain.status_code, retryable=False)
                 err.plain = True
                 raise err
+            q_en, q_km = quota_words(last_error)
             err = ProviderError(
-                en=f"All providers failed. Last error: {last_error.en}",
-                km=f"អ្នកផ្តល់សេវាទាំងអស់បរាជ័យ។ កំហុសចុងក្រោយ៖ {last_error.km}",
+                en=f"All providers failed. Last error: {last_error.en}"
+                   + (f" {q_en}" if q_en else ""),
+                km=f"អ្នកផ្តល់សេវាទាំងអស់បរាជ័យ។ កំហុសចុងក្រោយ៖ {last_error.km}"
+                   + (f" {q_km}" if q_km else ""),
                 provider=last_error.provider,
                 status_code=last_error.status_code, retryable=False,
             )
@@ -1439,6 +1607,97 @@ class AIEngine:
     # per thread (dub batches run side by side): the answer wait of the call
     # being made, 0 = _HTTP_TIMEOUT
     _tls = threading.local()
+    # pacing of Gemini requests per model, shared by every engine and thread:
+    # (provider, model) -> start times of the last minute / held until /
+    # refusals in a row / Google's own per-minute figure / last console note
+    _pace_lock = threading.Lock()
+    _pace_times: dict = {}
+    _pace_hold: dict = {}
+    _pace_strikes: dict = {}
+    _pace_learned: dict = {}
+    _pace_noted: dict = {}
+
+    def _pace_limit(self, prov: str, mdl: str) -> int:
+        """Requests a minute this app sends to a Gemini model (0 = no pacing:
+        not Gemini, or Settings → "Keep to Google's free per-minute limits"
+        off, for paid keys)."""
+        if prov != "gemini":
+            return 0
+        try:
+            on = self.config.get("ai.gemini_pace", True)
+        except Exception:
+            on = True
+        if on is False or str(on).strip().lower() in ("0", "false", "off", "no"):
+            return 0
+        learned = AIEngine._pace_learned.get((prov, mdl))
+        if learned:
+            return learned
+        m = mdl.lower()
+        if "lite" in m or "gemma" in m:
+            return _PACE_LITE
+        if "flash" in m or "pro" in m:
+            return _PACE_FLASH
+        return _PACE_OTHER
+
+    def _pace_wait(self, prov: str, mdl: str, waiter: threading.Event) -> float:
+        """Wait until a request to (prov, mdl) stays within its pace and past
+        any hold after a refusal; reserve its place. Seconds waited."""
+        if prov != "gemini":
+            return 0.0
+        limit = self._pace_limit(prov, mdl)
+        t_key = (prov, mdl)
+        waited = 0.0
+        while True:
+            with AIEngine._pace_lock:
+                now = time.time()
+                times = AIEngine._pace_times.setdefault(t_key, deque())
+                while times and times[0] <= now - _PACE_WINDOW_S:
+                    times.popleft()
+                held = AIEngine._pace_hold.get(t_key, 0.0)
+                until = held
+                if limit and len(times) >= limit:
+                    until = max(until, times[0] + _PACE_WINDOW_S)
+                if until <= now:
+                    times.append(now)
+                    return waited
+                note = (until - now >= 5.0
+                        and now - AIEngine._pace_noted.get(t_key, 0.0) >= 30.0)
+                if note:
+                    AIEngine._pace_noted[t_key] = now
+            if note:
+                why = ("Google refused a moment ago (its per-minute limit)" if held > now
+                       else f"keeping to {limit} requests a minute (Google's free limit)")
+                LOG_BUS.publish(f"[ai] {prov}/{mdl}: {why} — waiting {until - now:.0f} s")
+            step = min(max(0.05, until - now), 1.0)
+            if waiter.wait(step):
+                raise CancelledError("operation cancelled")
+            waited += step
+
+    def _pace_refused(self, prov: str, mdl: str, wait_s: float = 0.0) -> float:
+        """A per-minute refusal on (prov, mdl): every request to it waits —
+        Google's retryDelay when it gives one, else 15 s, doubling while
+        refusals go on (up to 120 s). Returns the wait."""
+        t_key = (prov, mdl)
+        with AIEngine._pace_lock:
+            n = AIEngine._pace_strikes.get(t_key, 0) + 1
+            AIEngine._pace_strikes[t_key] = n
+            hold = (min(wait_s + 1.0, _HOLD_STEPS[-1]) if wait_s > 0
+                    else _HOLD_STEPS[min(n, len(_HOLD_STEPS)) - 1])
+            AIEngine._pace_hold[t_key] = max(AIEngine._pace_hold.get(t_key, 0.0),
+                                             time.time() + hold)
+        return hold
+
+    def _pace_ok(self, prov: str, mdl: str) -> None:
+        AIEngine._pace_strikes.pop((prov, mdl), None)
+
+    @staticmethod
+    def _learn_pace(prov: str, mdl: str, exc: BaseException) -> None:
+        """Google named its per-minute request limit (e.g. 15): pace a little
+        below it from now on."""
+        qid = str(getattr(exc, "quota_id", "") or "")
+        value = int(getattr(exc, "quota_value", 0) or 0)
+        if value > 0 and "PerMinute" in qid and "Token" not in qid:
+            AIEngine._pace_learned[(prov, mdl)] = max(1, value - max(1, round(value * 0.2)))
 
     def _fallback_models(self, provider: str) -> list[str]:
         custom = self.config.get(f"provider.{provider}.fallback_models")
@@ -1540,8 +1799,10 @@ class AIEngine:
                                              **({"images": images} if images else {}))
             except ProviderError as exc:
                 last_exc = exc
-                log.warning("chat %s/%s key=%s attempt=%d failed: %s",
-                            provider, model, _mask_key(key), attempt + 1, exc.en)
+                limit_en = quota_words(exc)[0]
+                log.warning("chat %s/%s key=%s attempt=%d failed: %s%s",
+                            provider, model, _mask_key(key), attempt + 1, exc.en,
+                            f" [{limit_en}]" if limit_en else "")
                 if getattr(exc, "timeout", False):
                     # the model hangs, not the key: no key cooldown and no
                     # second long wait here — chat() moves on or retries once
@@ -2547,11 +2808,23 @@ if __name__ == "__main__":
         return f"{key} on {model}", 1, 1
 
     eng._dispatch_chat = quota
-    limits[("qk-A", "m1")] = ("minute", 30.0)
+    # Google's per-minute limit counts for the whole project (every key
+    # alike): the model waits Google's retryDelay, then the next key — no
+    # sweep through the keys (30 Nov, #50)
+    limits[("qk-A", "m1")] = ("minute", 3.0)
     t0 = time.monotonic()
     got = [eng.chat(feature="translate_draft", messages=msg).text for _ in range(4)]
-    check("one key at its per-minute limit: the next key answers at once (no 30 s wait)",
-          time.monotonic() - t0 < 3 and all(g.startswith(("qk-B", "qk-C")) for g in got))
+    took = time.monotonic() - t0
+    check("one key at its per-minute limit: every request to the model waits (Google's "
+          f"retryDelay, 4 s here), then the next key answers ({took:.1f} s)",
+          3.8 <= took < 7 and len(got) == 4 and len(asked) == 5
+          and asked[[k for k, _m in asked].index("qk-A") + 1][0] != "qk-A")
+    AIEngine._pace_hold.clear()
+    AIEngine._pace_strikes.clear()
+    limits[("qk-A", "m1")] = ("minute", 30.0)
+    AIEngine._key_rest[("gemini", "qk-A", "m1")] = (time.time() + 31, "minute")
+    asked.clear()
+    got = [eng.chat(feature="translate_draft", messages=msg).text for _ in range(4)]
     check("…and that key is not asked again on that model while it rests",
           [k for k, _m in asked].count("qk-A") <= 1)
     AIEngine._key_rest.clear()
@@ -2720,6 +2993,80 @@ if __name__ == "__main__":
           r.text == "dk-new on lite" and asked == [("dk-new", "lite")])
     limits.clear()
     fresh()
+    cfg.close()
+
+    print("a slow model with nothing else left (27 Nov 03:36 / 04:11):")
+    cfg = ConfigManager(pathlib.Path(tempfile.mkdtemp()) / "t9.db")
+    cfg.set_route("translate_draft", Route(provider="gemini", model="slowlite",
+                                           fallback_provider="gemini", fallback_model="spent"))
+    cfg.set("provider.gemini.fallback_models", [])
+    cfg.add_keys("gemini", ["sk-A", "sk-B"])
+    eng = AIEngine(cfg)
+    waits: list[tuple[str, int]] = []
+
+    def slow_or_spent(provider, key, model, *a, **k):
+        read = int(getattr(eng._tls, "read_s", 0) or _HTTP_TIMEOUT[1])
+        waits.append((model, read))
+        if model == "spent":                   # out of today's quota on every key
+            err = ProviderError("gemini HTTP 429: You exceeded your current quota",
+                                provider=provider, status_code=429, retryable=True)
+            err.quota_scope, err.retry_after = "day", 40000.0
+            raise err
+        if read < 250:                         # it answers after about 2 minutes
+            err = ProviderError(f"gemini/{model} did not answer within {read} s.",
+                                provider=provider, retryable=True)
+            err.timeout, err.after = True, read
+            raise err
+        return "the slow answer", 1, 1
+
+    eng._dispatch_chat = slow_or_spent
+    fresh()
+    r = eng.chat(feature="translate_draft", messages=msg)
+    check("the only model with quota left, too slow for the short wait, is asked again with "
+          "the full wait instead of the task pausing",
+          r.text == "the slow answer"
+          and [w for m, w in waits if m == "slowlite"] == [_FALLBACK_READ_S, _HTTP_TIMEOUT[1]])
+
+    def never(provider, key, model, *a, **k):
+        read = int(getattr(eng._tls, "read_s", 0) or _HTTP_TIMEOUT[1])
+        waits.append((model, read))
+        if model == "spent":
+            err = ProviderError("gemini HTTP 429: You exceeded your current quota",
+                                provider=provider, status_code=429, retryable=True)
+            err.quota_scope, err.retry_after = "day", 40000.0
+            raise err
+        err = ProviderError(f"gemini/{model} did not answer within {read} s.",
+                            provider=provider, retryable=True)
+        err.timeout, err.after = True, read
+        raise err
+
+    eng._dispatch_chat = never
+    fresh()
+    waits.clear()
+    try:
+        eng.chat(feature="translate_draft", messages=msg)
+        hung = None
+    except ProviderError as exc:
+        hung = exc
+    check("…one that never answers: the full wait twice, then the pause says it did not "
+          "answer in time",
+          hung is not None and ai_failure_kind(hung) == "timeout"
+          and [w for m, w in waits if m == "slowlite"]
+          == [_FALLBACK_READ_S, _HTTP_TIMEOUT[1], _HTTP_TIMEOUT[1]])
+    fresh()
+    cfg.close()
+    cfg = ConfigManager(pathlib.Path(tempfile.mkdtemp()) / "t10.db")
+    cfg.add_keys("gemini", ["fk"])
+    cfg.set_route("translate_polish", Route(provider="gemini", model="gemini-3.6-flash",
+                                            fallback_provider="gemini",
+                                            fallback_model="gemini-flash-lite-latest"))
+    chain = AIEngine(cfg)._resolve_targets("translate_polish", None, None)
+    check("every Gemini route ends with gemini-3.1-flash-lite (overnight the one model with "
+          "quota left; the polish route paused without it), then Gemma 4, the slow last "
+          f"resort with its own quota (#54): {[m for _p, m in chain]}",
+          [m for _p, m in chain] == ["gemini-3.6-flash", "gemini-flash-lite-latest",
+                                     "gemini-flash-latest", "gemini-3.1-flash-lite",
+                                     "gemma-4-31b-it"])
     cfg.close()
 
     print("no key / why no AI answered:")
@@ -2994,6 +3341,139 @@ if __name__ == "__main__":
     AIEngine._image_model_cache.clear()
     ed_cfg.close()
     or_cfg.close()
+
+    print("Google's refusals and pacing (30 Nov, #50 #51 #53):")
+    bare_body = json.dumps({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                                      "message": "Resource has been exhausted (e.g. check quota)."}})
+    minute_body = json.dumps({"error": {"code": 429, "message": "You exceeded your current quota",
+        "details": [{"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [
+            {"quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+             "quotaId": "GenerateRequestsPerMinutePerProjectPerModel-FreeTier",
+             "quotaDimensions": {"location": "global", "model": "gemini-3.5-flash-lite"},
+             "quotaValue": "15"}]},
+            {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "37s"}]}})
+    both_body = minute_body.replace(
+        '"violations": [', '"violations": [{"quotaId": '
+        '"GenerateRequestsPerDayPerProjectPerModel-FreeTier", "quotaValue": "500", '
+        '"quotaDimensions": {"model": "gemini-3.5-flash-lite"}}, ')
+    qb, qm, qd = _gemini_quota(bare_body), _gemini_quota(minute_body), _gemini_quota(both_body)
+    check("a bare 'Resource has been exhausted' names no limit",
+          qb["scope"] == "" and qb["quota_id"] == "" and qb["retry_s"] == 0)
+    check("a named per-minute limit: its size, model and wait",
+          qm["scope"] == "minute" and qm["value"] == 15 and qm["retry_s"] == 37
+          and qm["model"] == "gemini-3.5-flash-lite")
+    check("per day and per minute named together: the daily one counts",
+          qd["scope"] == "day" and qd["value"] == 500)
+    e_m = ProviderError("gemini HTTP 429: x", provider="gemini", status_code=429)
+    e_m.quota_id, e_m.quota_value, e_m.quota_model = (
+        "GenerateRequestsPerMinutePerProjectPerModel-FreeTier", 15, "gemini-3.5-flash-lite")
+    e_b = ProviderError("gemini HTTP 429: Resource has been exhausted", provider="gemini",
+                        status_code=429)
+    check("in words: Google's own limit, or that it named none",
+          quota_words(e_m)[0] == "Google's limit: 15 requests a minute on gemini-3.5-flash-lite."
+          and "named no limit" in quota_words(e_b)[0] and quota_words(e_m)[1].startswith("ដែន"))
+
+    _hold_real, _max_real, _win_real = _HOLD_STEPS, _HOLD_MAX_S, _PACE_WINDOW_S
+    _HOLD_STEPS = (0.3, 0.6, 1.2, 2.4)          # the waits, shortened for the test
+    cfg = ConfigManager(pathlib.Path(tempfile.mkdtemp()) / "t_pace.db")
+    cfg.set_route("translate_draft", Route(provider="gemini", model="m-lite"))
+    cfg.set("provider.gemini.fallback_models", [])
+    cfg.add_keys("gemini", [f"pk-{i}" for i in range(6)])
+    eng = AIEngine(cfg)
+    for d in (AIEngine._blocked_models, AIEngine._key_rest, AIEngine._pace_hold,
+              AIEngine._pace_strikes, AIEngine._pace_times, AIEngine._pace_learned):
+        d.clear()
+    asked.clear()
+    refuse = {"n": 2, "body": bare_body}
+
+    def google(provider, key, model, *a, **k):
+        asked.append((key, model))
+        if refuse["n"] > 0:
+            refuse["n"] -= 1
+            err = ProviderError("gemini HTTP 429: " + _extract_error_message(refuse["body"]),
+                                provider=provider, status_code=429, retryable=True)
+            q = _gemini_quota(refuse["body"])
+            err.quota_scope, err.retry_after = q["scope"], q["retry_s"]
+            err.quota_id, err.quota_value, err.quota_model = (q["quota_id"], q["value"],
+                                                              q["model"])
+            raise err
+        return f"{key} on {model}", 1, 1
+
+    eng._dispatch_chat = google
+    t0 = time.monotonic()
+    r = eng.chat(feature="translate_draft", messages=msg)
+    took = time.monotonic() - t0
+    rests = [v for v in AIEngine._key_rest.values()]
+    check("28 Nov again (bare refusals): the model waits and the request goes through — "
+          f"3 requests, not one per key, no key set aside for the day ({took:.1f} s)",
+          r.text.endswith("on m-lite") and len(asked) == 3 and 0.8 <= took < 3
+          and all(kind == "minute" for _u, kind in rests))
+    asked.clear()
+    refuse.update(n=10_000)                        # Google refuses on and on
+    _HOLD_MAX_S = 2.0
+    for d in (AIEngine._key_rest, AIEngine._pace_hold, AIEngine._pace_strikes):
+        d.clear()
+    err = None
+    t0 = time.monotonic()
+    try:
+        eng.chat(feature="translate_draft", messages=msg)
+    except ProviderError as exc:
+        err = exc
+    took = time.monotonic() - t0
+    check("refused on and on: the task pauses as busy (a few minutes), never as "
+          f"'today's quota used up' ({took:.1f} s, {len(asked)} requests)",
+          err is not None and ai_failure_kind(err) == "busy" and "named no limit" in err.en
+          and len(asked) <= 6 and took < 15)
+    _HOLD_MAX_S = _max_real
+    refuse.update(n=1, body=minute_body)
+    for d in (AIEngine._key_rest, AIEngine._pace_hold, AIEngine._pace_strikes,
+              AIEngine._pace_learned):
+        d.clear()
+    _orig_refused = AIEngine._pace_refused
+    AIEngine._pace_refused = lambda self, p, m, w=0.0: _orig_refused(self, p, m, 0.2)
+    eng.chat(feature="translate_draft", messages=msg)
+    AIEngine._pace_refused = _orig_refused
+    check("Google named 15 a minute: the app keeps to 12 a minute from then on",
+          eng._pace_limit("gemini", "m-lite") == 12 and AIEngine._pace_learned)
+    refuse.update(n=1, body=both_body)
+    for d in (AIEngine._key_rest, AIEngine._pace_hold, AIEngine._pace_strikes):
+        d.clear()
+    asked.clear()
+    r = eng.chat(feature="translate_draft", messages=msg)
+    day_rests = [k for k, (u, kind) in AIEngine._key_rest.items() if kind == "day"]
+    check("a named daily limit: that key rests until Google's reset, the next key answers "
+          "at once", len(day_rests) == 1 and len(asked) == 2 and r.text.endswith("on m-lite"))
+    # pacing: 2 a "minute" (shortened to 1 s), 5 requests → at least 2 s
+    for d in (AIEngine._key_rest, AIEngine._pace_hold, AIEngine._pace_strikes,
+              AIEngine._pace_times, AIEngine._pace_learned):
+        d.clear()
+    _PACE_WINDOW_S = 1.0
+    AIEngine._pace_learned[("gemini", "m-lite")] = 2
+    t0 = time.monotonic()
+    for _ in range(5):
+        eng.chat(feature="translate_draft", messages=msg)
+    paced = time.monotonic() - t0
+    cfg.set("ai.gemini_pace", False)               # paid keys: Settings off
+    AIEngine._pace_times.clear()
+    t0 = time.monotonic()
+    for _ in range(5):
+        eng.chat(feature="translate_draft", messages=msg)
+    free = time.monotonic() - t0
+    check(f"paced to 2 a minute (a 1 s minute here): 5 requests took {paced:.1f} s; "
+          f"with pacing off in Settings {free:.1f} s",
+          paced >= 1.9 and free < 0.5)
+    check("default paces: Flash-Lite and Gemma 12 a minute, Flash 4; OpenRouter not paced",
+          [AIEngine(cfg)._pace_limit("gemini", m) for m in ("gemini-flash-lite-latest",)] == [0]
+          and (cfg.set("ai.gemini_pace", True) or True)
+          and eng._pace_limit("gemini", "gemini-3.1-flash-lite") == 12
+          and eng._pace_limit("gemini", "gemma-4-31b-it") == 12
+          and eng._pace_limit("gemini", "gemini-3.6-flash") == 4
+          and eng._pace_limit("openrouter", "google/gemini-3.5-flash-lite") == 0)
+    _HOLD_STEPS, _PACE_WINDOW_S = _hold_real, _win_real
+    for d in (AIEngine._key_rest, AIEngine._pace_hold, AIEngine._pace_strikes,
+              AIEngine._pace_times, AIEngine._pace_learned):
+        d.clear()
+    cfg.close()
 
     if failures:
         print(f"FAILED: {failures} test(s)")

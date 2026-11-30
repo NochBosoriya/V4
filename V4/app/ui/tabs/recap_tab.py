@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 from app.core.errors import AppError
 from app.core.i18n import pick, tr
 from app.core.logger import get_logger
-from app.core.paths import projects_dir
+from app.core.paths import project_file, projects_dir
 from app.ui.workers import FnWorker
 
 if TYPE_CHECKING:
@@ -208,9 +208,8 @@ def _part(progress, lo: float, hi: float, prefix: str = ""):
 
 def _recap_json_path(video: str, lang: str) -> str:
     """Where a recap written for `video` is kept (Load JSON opens it again)."""
-    return os.path.join(str(projects_dir()),
-                        _safe_name(os.path.splitext(os.path.basename(video))[0])
-                        + f".recap.{lang}.json")
+    return str(project_file(_safe_name(os.path.splitext(os.path.basename(video))[0])
+                            + f".recap.{lang}.json"))
 
 
 def _spoken_rows(rows) -> list:
@@ -247,6 +246,7 @@ def _full_pipeline_fn(ai, video: str, whisper_size: str, use_demucs: bool,
         out["stopped"] = True
     except AppError as e:
         out["en"], out["km"] = e.en, e.km
+        out["why"] = getattr(e, "fail_kind", "")     # "separation": Try again / Keep
     except Exception as e:  # noqa: BLE001 - the recap text is kept either way
         log.exception("recap video failed")
         out["en"] = out["km"] = str(e)
@@ -832,7 +832,8 @@ class RecapTab(QWidget):
         except Exception:
             log.exception("could not start worker")
 
-    def _run_task(self, row, fn, *args, on_ok=None, running_text="", **kwargs):
+    def _run_task(self, row, fn, *args, on_ok=None, on_fail=None, running_text="",
+                  **kwargs):
         # One recap job at a time: they share the transcript / timeline, and
         # two at once run Whisper and the AI twice (double time, double cost).
         if any(w.isRunning() for w in self._workers):
@@ -862,6 +863,9 @@ class RecapTab(QWidget):
 
         def _fail(en, km):
             _row_progress(row, 0.0, tr("common.failed", "Failed"))
+            # on_fail(error) -> True: it showed the failure its own way
+            if on_fail is not None and on_fail(worker.error):
+                return
             QMessageBox.warning(self, tr("err.title", "Error"), _msg(en, km))
 
         worker.finished_ok.connect(_ok)
@@ -949,11 +953,47 @@ class RecapTab(QWidget):
                                      "ឯកសារលទ្ធផលមិនត្រូវជាន់លើវីដេអូប្រភពទេ។"))
             return
 
+        self._start_assemble(video, rows, out_path, dlg.options())
+
+    def _start_assemble(self, video: str, rows: list, out_path: str, options: dict) -> None:
+        """Step 3 (also after Try again / Keep the original voices)."""
+        def failed(err) -> bool:
+            if getattr(err, "fail_kind", "") != "separation":
+                return False
+            self._ask_separation(err.en, err.km, video, rows, out_path, options)
+            return True
+
         self._run_task(
             self.assemble_row, _assemble_fn, video, rows, out_path,
-            dlg.options(), self.ctx.config,
+            options, self.ctx.config,
             on_ok=lambda result: self._show_video_done(video, result),
+            on_fail=failed,
             running_text=tr("recap.assembling", "Assembling recap video…"))
+
+    def _ask_separation(self, en: str, km: str, video: str, rows: list, out_path: str,
+                        options: dict) -> None:
+        """Removing the original voices from the background failed (the
+        montage stops there, as the dub does): Try again, Keep the original
+        voices (this video only), or Cancel."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(tr("recap.title", "Recap"))
+        box.setText(pick(en, km))
+        box.setInformativeText(tr(
+            "recap.sep_hint", "Try again removes the original voices once more. Keep the "
+            "original voices makes this video with them left under the narration (only "
+            "this time). Cancel stops here."))
+        again = box.addButton(tr("dub.run.try_again", "Try again"),
+                              QMessageBox.ButtonRole.AcceptRole)
+        keep = box.addButton(tr("dub.run.keep_voices", "Keep the original voices"),
+                             QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(again)
+        box.exec()
+        if box.clickedButton() is again:
+            self._start_assemble(video, rows, out_path, options)
+        elif box.clickedButton() is keep:
+            self._start_assemble(video, rows, out_path, dict(options, remove_voices=False))
 
     def _show_video_done(self, video: str, result) -> None:
         """A recap video is made (step 3 or Full Pipeline): say so, show it,
@@ -1086,16 +1126,22 @@ class RecapTab(QWidget):
                                              "is written (it is in the timeline).")
                     + " " + again)
                 return
+            if out.get("why") == "separation":
+                # the recap is written; only the voices could not be removed
+                self._ask_separation(out["en"], out["km"], video,
+                                     _spoken_rows(project.rows), out_path, opts)
+                return
             QMessageBox.warning(
                 self, tr("recap.title", "Recap"),
                 tr("recap.full_no_video", "The recap is written (it is in the timeline), "
                                           "but the video could not be made:")
                 + "\n" + pick(out["en"], out["km"]) + "\n\n" + again)
 
+        opts = dlg.options()
         self._run_task(
             self.full_row, _full_pipeline_fn, self.ctx.ai, video,
             self.model_combo.currentText(), self.demucs_check.isChecked(),
-            lang, float(self.minutes_spin.value()), out_path, dlg.options(),
+            lang, float(self.minutes_spin.value()), out_path, opts,
             self.ctx.config,
             on_ok=done,
             running_text=tr("recap.pipeline_running", "Running pipeline…"))

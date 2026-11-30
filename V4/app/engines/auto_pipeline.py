@@ -26,7 +26,7 @@ from typing import Callable
 from app.core.ai_engine import ai_failure_kind, ai_unavailable
 from app.core.errors import AppError, CancelledError
 from app.core.logger import LOG_BUS, get_logger
-from app.core.paths import projects_dir
+from app.core.paths import project_file
 
 log = get_logger("auto_pipeline")
 
@@ -116,7 +116,7 @@ class AutoPipeline:
     def _recap(self, video: str, opts: AutoOptions, base: str, progress, cancel):
         from app.engines.montage_engine import MontageOptions, assemble_recap
         from app.engines.recap_engine import RecapEngine, RecapProject
-        proj = str(projects_dir() / f"{_stem(video)}.recap.{opts.target_lang}.json")
+        proj = str(project_file(f"{_stem(video)}.recap.{opts.target_lang}.json"))
         if _fresh(proj, opts):
             project = RecapProject.load(proj)
         else:

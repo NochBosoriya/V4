@@ -17,9 +17,10 @@ import tempfile
 import time
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon
 from PySide6.QtWidgets import (
+    QAbstractItemDelegate,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -40,6 +41,11 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QSplitter,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionComboBox,
+    QStyleOptionToolButton,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -59,7 +65,7 @@ from app.ui import theme
 from app.ui.run_panel import RunPanel, _fmt_bytes, _fmt_clock, _keep_awake  # noqa: F401
 from app.ui.run_panel import FIX_IN_SETTINGS, ask_no_key, no_ai_key, open_settings
 from app.ui.langs import LANGS
-from app.ui.widgets import ProgressRow
+from app.ui.widgets import FlowLayout, ProgressRow, scroll_page
 from app.ui.workers import FnWorker
 
 if TYPE_CHECKING:
@@ -94,6 +100,150 @@ def _ro(text: str) -> QTableWidgetItem:
     it = QTableWidgetItem(text)
     it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
     return it
+
+
+# --- the Lines table's light cells -------------------------------------------
+# The table used to give every row two QComboBoxes (speaker, voice) and a ▶
+# button. A 3 h 40 min dub has 7,500 lines: 22,500 widgets, and opening the
+# project, the end of every run or pause, one changed voice and a language
+# switch each froze the window for 1–3 minutes (Windows greys it out, "not
+# responding"). The cells are now painted to look the same; a real drop-down
+# list is made only for the cell being changed.
+LOOK_ROLE = int(Qt.ItemDataRole.UserRole) + 1   # a voice cell's background tint
+
+
+class _PopupCombo(QComboBox):
+    """The drop-down list a Lines cell opens; says when its list closes."""
+    popup_closed = Signal()
+
+    def hidePopup(self) -> None:
+        super().hidePopup()
+        self.popup_closed.emit()
+
+
+def _alive(obj) -> bool:
+    try:
+        obj.objectName()
+        return True
+    except RuntimeError:            # deleted on the C++ side
+        return False
+
+
+class _ChoiceCell(QStyledItemDelegate):
+    """A cell painted like a drop-down list; clicking it opens a real one.
+    `choices(row)` -> ([(text, data)], current data); `chosen(row, data)`
+    applies the pick (the cell's own text is set by the table's refresh)."""
+
+    def __init__(self, table: QTableWidget, choices, chosen):
+        super().__init__(table)
+        self._table, self._choices, self._chosen = table, choices, chosen
+        self._looks: dict[str, QComboBox] = {}
+
+    def _look(self, tint: str) -> QComboBox:
+        """A hidden drop-down list with the theme's style (and the cell's
+        tint): the cell is painted exactly as that widget would be."""
+        cb = self._looks.get(tint)
+        if cb is None:
+            cb = QComboBox(self._table)
+            cb.hide()
+            if tint:
+                cb.setStyleSheet(
+                    f"QComboBox {{ background-color: {theme.css_rgba(tint)}; }}")
+            cb.ensurePolished()
+            self._looks[tint] = cb
+        return cb
+
+    def paint(self, painter, option, index) -> None:
+        cell = QStyleOptionViewItem(option)
+        self.initStyleOption(cell, index)
+        cell.text = ""
+        widget = option.widget
+        (widget.style() if widget else QApplication.style()).drawControl(
+            QStyle.ControlElement.CE_ItemViewItem, cell, painter, widget)
+        look = self._look(str(index.data(LOOK_ROLE) or ""))
+        box = QStyleOptionComboBox()
+        box.initFrom(look)
+        box.rect = option.rect
+        box.currentText = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        box.state = QStyle.StateFlag.State_Enabled | (
+            option.state & QStyle.StateFlag.State_MouseOver)
+        box.subControls = QStyle.SubControl.SC_All
+        style = look.style()
+        painter.save()
+        try:
+            style.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, box, painter, look)
+            style.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, box, painter, look)
+        finally:
+            painter.restore()
+
+    def createEditor(self, parent, option, index):
+        cb = _PopupCombo(parent)
+        items, current = self._choices(index.row())
+        for text, data in items:
+            cb.addItem(text, data)
+        cb.setCurrentIndex(max(0, cb.findData(current)))
+        row = index.row()
+
+        def picked(_k: int, cb=cb, row=row) -> None:
+            data = cb.currentData()
+            QTimer.singleShot(0, lambda: self._chosen(row, data))
+
+        def closed(cb=cb) -> None:
+            QTimer.singleShot(0, lambda: self._close(cb))
+
+        cb.activated.connect(picked)
+        cb.popup_closed.connect(closed)
+        return cb
+
+    def _close(self, cb: QComboBox) -> None:
+        if _alive(cb) and not cb.property("closed"):
+            cb.setProperty("closed", True)
+            self.closeEditor.emit(cb, QAbstractItemDelegate.EndEditHint.NoHint)
+
+    def setEditorData(self, editor, index) -> None:
+        if not editor.property("opened"):          # open its list at once
+            editor.setProperty("opened", True)
+            QTimer.singleShot(0, lambda: editor.showPopup() if _alive(editor) else None)
+
+    def setModelData(self, editor, model, index) -> None:
+        pass                    # applied by `chosen`, not written into the cell
+
+    def updateEditorGeometry(self, editor, option, index) -> None:
+        editor.setGeometry(option.rect)
+
+
+class _PlayCell(QStyledItemDelegate):
+    """The ▶ of a Lines row, painted as the small button it used to be (a
+    click on the cell plays the line)."""
+
+    def __init__(self, table: QTableWidget):
+        super().__init__(table)
+        self._button = QToolButton(table)
+        self._button.hide()
+        self._button.ensurePolished()
+
+    def paint(self, painter, option, index) -> None:
+        cell = QStyleOptionViewItem(option)
+        self.initStyleOption(cell, index)
+        cell.text = ""
+        widget = option.widget
+        (widget.style() if widget else QApplication.style()).drawControl(
+            QStyle.ControlElement.CE_ItemViewItem, cell, painter, widget)
+        b = QStyleOptionToolButton()
+        b.initFrom(self._button)
+        b.rect = option.rect
+        b.text = "▶"
+        b.toolButtonStyle = Qt.ToolButtonStyle.ToolButtonTextOnly
+        b.subControls = QStyle.SubControl.SC_ToolButton
+        b.state = QStyle.StateFlag.State_Enabled | QStyle.StateFlag.State_Raised | (
+            option.state & QStyle.StateFlag.State_MouseOver)
+        style = self._button.style()
+        painter.save()
+        try:
+            style.drawComplexControl(QStyle.ComplexControl.CC_ToolButton, b, painter,
+                                     self._button)
+        finally:
+            painter.restore()
 
 
 # --- worker functions (run off the UI thread) --------------------------------
@@ -250,7 +400,14 @@ class DubTab(QWidget):
             "music does not need to be separated."))
         self.quality_combo = QComboBox()
         self.quality_combo.addItem(tr("dub.q.high", "Best: translate + AI review"), "high")
+        self.quality_combo.addItem(tr("dub.q.balanced",
+                                      "Balanced: AI review, meaning check of changed lines"),
+                                   "balanced")
         self.quality_combo.addItem(tr("dub.q.fast", "Fast: single pass"), "fast")
+        self.quality_combo.setToolTip(tr(
+            "dub.q.tip",
+            "AI requests of the Translate step per hour of video (free Gemini allows 500 a day "
+            "on Flash-Lite): Best about 105, Balanced about 85, Fast about 35."))
         self.tempo_spin = QDoubleSpinBox()
         self.tempo_spin.setRange(1.0, 2.5)
         self.tempo_spin.setSingleStep(0.1)
@@ -407,13 +564,11 @@ class DubTab(QWidget):
         recheck.clicked.connect(self._run_readiness)
         self.ready_head.right.addWidget(recheck)
         mon.addWidget(self.ready_head)
-        tiles = QHBoxLayout()
-        tiles.setSpacing(10)
         self.hw_tiles: dict[str, dw.HwTile] = {}
         for key in ("gpu", "cuda", "vram", "python"):
             self.hw_tiles[key] = dw.HwTile()
-            tiles.addWidget(self.hw_tiles[key], 1)
-        mon.addLayout(tiles)
+        # one row, or 2 × 2 on a narrow panel
+        mon.addWidget(dw.TileRow(list(self.hw_tiles.values()), spacing=10))
         self.ready_body = dw.clear_widget()
         rb = QVBoxLayout(self.ready_body)
         rb.setContentsMargins(0, 0, 0, 0)
@@ -449,11 +604,16 @@ class DubTab(QWidget):
         self.task_head.fold.setToolTip(tr("dub.tasks.fold", "Show or hide the task list"))
         self.task_head.toggled.connect(lambda on: self.task_tree.setVisible(on))
         self.task_counts: dict[str, dw.Counter] = {}
+        # the counts wrap onto a second line on a narrow panel: in Khmer they
+        # held the task panel 680 px wide in a 510 px view (27 Nov)
+        counts_box = dw.clear_widget()
+        counts = FlowLayout(counts_box, spacing=12, right=True)
         for key, icon, color in (("running", "clock", dw.BLUE), ("pending", "clock", dw.GREY),
                                  ("done", "check", dw.GREEN), ("warn", "warn", dw.AMBER),
                                  ("failed", "cross", dw.RED)):
             self.task_counts[key] = dw.Counter(icon, color)
-            self.task_head.right.addWidget(self.task_counts[key])
+            counts.addWidget(self.task_counts[key])
+        self.task_head.right.addWidget(counts_box, 1)
         mon.addWidget(self.task_head)
         self.task_tree = QTreeWidget()
         self.task_tree.setColumnCount(3)
@@ -494,9 +654,12 @@ class DubTab(QWidget):
         self.tabs.addTab(self._build_output(), tr("dub.tab.output", "Output"))
         sv.addWidget(self.tabs)
         split.addWidget(self.side)
-        split.setStretchFactor(0, 3)
-        split.setStretchFactor(1, 2)
-        split.setSizes([840, 560])
+        # equal halves: the tables' side used to need 735 px (the Glossary
+        # page's one-row buttons), which left the task panel 333 px at a
+        # 1100 px window — its error buttons ran off the edge
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 1)
+        split.setSizes([700, 700])
         root.addWidget(split, 1)
 
         self.status_label = dw.AutoHideLabel("")
@@ -586,14 +749,28 @@ class DubTab(QWidget):
         hh = self.line_table.horizontalHeader()
         hh.setSectionResizeMode(L_SRC, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(L_TXT, QHeaderView.ResizeMode.Stretch)
-        for c, wdt in ((L_NUM, 44), (L_START, 76), (L_END, 76), (L_SPK, 160),
-                       (L_VOICE, 120), (L_FIT, 116), (L_PLAY, 34)):
+        # (narrower than before 27 Nov: Original / Translation share what is
+        # left, and a 1920 px window now leaves them room without scrolling)
+        for c, wdt in ((L_NUM, 44), (L_START, 72), (L_END, 72), (L_SPK, 140),
+                       (L_VOICE, 120), (L_FIT, 108), (L_PLAY, 34)):
             self.line_table.setColumnWidth(c, wdt)
         self.line_table.setWordWrap(True)
         self.line_table.cellChanged.connect(self._on_line_cell)
         self.line_table.cellDoubleClicked.connect(self._on_line_dclick)
         self.line_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.line_table.customContextMenuRequested.connect(self._on_lines_menu)
+        # painted cells instead of a widget per row (see _ChoiceCell)
+        self._row_of: dict[int, int] = {}          # line index -> table row
+        self.line_table.setMouseTracking(True)     # the painted cells' hover look
+        self.line_table.setItemDelegateForColumn(
+            L_SPK, _ChoiceCell(self.line_table, self._speaker_choices, self._speaker_picked))
+        self.line_table.setItemDelegateForColumn(
+            L_VOICE, _ChoiceCell(self.line_table, self._voice_choices, self._voice_picked))
+        self.line_table.setItemDelegateForColumn(L_PLAY, _PlayCell(self.line_table))
+        self.line_table.cellClicked.connect(self._on_line_click)
+        # Original / Translation never squeezed to a character: below
+        # _TEXT_MIN each, the table scrolls sideways (_fit_line_columns)
+        self.line_table.installEventFilter(self)
         v.addWidget(self.line_table, 1)
         hint = QLabel(tr("dub.l.voice_hint",
                          "Voice: blue = voiced with the other gender than its character; "
@@ -604,33 +781,124 @@ class DubTab(QWidget):
         v.addWidget(hint)
         return w
 
-    def _voice_combo(self, i: int) -> QComboBox:
+    _TEXT_MIN = 110       # px Original and Translation keep in the Lines table
+
+    def eventFilter(self, obj, ev):  # noqa: N802 (Qt override)
+        if obj is getattr(self, "line_table", None) and ev.type() == QEvent.Type.Resize:
+            QTimer.singleShot(0, self._fit_line_columns)
+        return super().eventFilter(obj, ev)
+
+    def _fit_line_columns(self, rows: bool = True) -> None:
+        """Original and Translation share what the other columns leave; when
+        that is under _TEXT_MIN each they keep _TEXT_MIN and the table scrolls
+        sideways — at 1440 px they were one character wide (a Chinese line
+        then stood one character per row). `rows`: measure the rows' heights
+        again when the widths change (the table fill measures them itself)."""
+        t = self.line_table
+        hh = t.horizontalHeader()
+        fixed = sum(t.columnWidth(c) for c in range(t.columnCount())
+                    if c not in (L_SRC, L_TXT))
+        room = t.viewport().width() - fixed
+        mode = (QHeaderView.ResizeMode.Stretch if room >= 2 * self._TEXT_MIN
+                else QHeaderView.ResizeMode.Interactive)
+        if hh.sectionResizeMode(L_SRC) == mode:
+            return
+        for c in (L_SRC, L_TXT):
+            hh.setSectionResizeMode(c, mode)
+            if mode == QHeaderView.ResizeMode.Interactive:
+                t.setColumnWidth(c, self._TEXT_MIN)
+        if rows and t.rowCount():
+            t.resizeRowsToContents()        # the rows' heights for the new widths
+
+    def _voice_options(self, i: int) -> list[tuple[str, str]]:
+        """The Voice choices of line i: like its character (♂/♀), Male, Female."""
+        p = self.project
+        ch = p.character(p.lines[i].speaker)
+        cg = ch.gender if ch else "F"
+        return [(tr("dub.l.voice.char", "Like character") + (" ♂" if cg == "M" else " ♀"), ""),
+                (tr("dub.male", "Male") + " ♂", "M"),
+                (tr("dub.female", "Female") + " ♀", "F")]
+
+    def _voice_item(self, i: int) -> QTableWidgetItem:
+        """Line i's Voice cell: the chosen voice, why (tooltip), and its
+        tint — blue: voiced with the other gender than its character;
+        yellow: sounds like the other gender, to check."""
         p = self.project
         ln = p.lines[i]
         ch = p.character(ln.speaker)
         cg = ch.gender if ch else "F"
-        cb = QComboBox()
-        cb.addItem(tr("dub.l.voice.char", "Like character") + (" ♂" if cg == "M" else " ♀"), "")
-        cb.addItem(tr("dub.male", "Male") + " ♂", "M")
-        cb.addItem(tr("dub.female", "Female") + " ♀", "F")
-        cb.setCurrentIndex(max(0, cb.findData(ln.gender)))
+        opts = self._voice_options(i)
+        text = next((t for t, d in opts if d == ln.gender), opts[0][0])
         tip = tr("dub.l.voice.tip", "Voice gender of this line")
         if ln.voice_gender:
             tip += (f"\n{tr('dub.l.measured', 'Sounds')}: "
                     + (tr("dub.male", "Male") if ln.voice_gender == "M" else tr("dub.female", "Female"))
                     + f" ({ln.voice_conf:.0%})")
+        tint = ""
         if ln.gender_src == "voice":
             tip += "\n" + tr("dub.l.auto_switched",
                              "Switched automatically: this character mixes two voices.")
-            cb.setStyleSheet(f"QComboBox {{ background-color: {_SWITCHED_COLOR}; }}")
+            tint = _SWITCHED_COLOR
         elif (not ln.gender and ln.voice_gender and ln.voice_gender != cg
               and ln.voice_conf >= 0.6):
             tip += "\n" + tr("dub.l.check", "Sounds like the other gender — check it.")
-            cb.setStyleSheet(f"QComboBox {{ background-color: {_UNSURE_COLOR}; }}")
-        cb.setToolTip(tip)
-        cb.currentIndexChanged.connect(
-            lambda _x, idx=i, c=cb: self._set_line_gender([idx], c.currentData()))
-        return cb
+            tint = _UNSURE_COLOR
+        it = QTableWidgetItem(text)
+        it.setToolTip(tip)
+        it.setData(LOOK_ROLE, tint)
+        return it
+
+    def _speaker_item(self, i: int) -> QTableWidgetItem:
+        """Line i's Speaker cell: 'Name (S1)' as the drop-down list shows it."""
+        p = self.project
+        cid = p.lines[i].speaker
+        ch = p.character(cid)
+        return QTableWidgetItem(f"{ch.label()} ({ch.id})" if ch else cid)
+
+    def _line_of_row(self, row: int) -> int | None:
+        num = self.line_table.item(row, L_NUM)
+        return int(num.data(Qt.ItemDataRole.UserRole)) if num is not None else None
+
+    def _speaker_choices(self, row: int):
+        i = self._line_of_row(row)
+        p = self.project
+        if i is None or p is None:
+            return [], ""
+        cur = p.lines[i].speaker
+        items = [(f"{ch.label()} ({ch.id})", ch.id) for ch in p.characters]
+        if not any(d == cur for _t, d in items):
+            items.append((cur, cur))
+        return items, cur
+
+    def _voice_choices(self, row: int):
+        i = self._line_of_row(row)
+        if i is None or self.project is None:
+            return [], ""
+        return self._voice_options(i), self.project.lines[i].gender
+
+    def _speaker_picked(self, row: int, cid) -> None:
+        i = self._line_of_row(row)
+        if i is not None:
+            self._set_line_speaker(i, str(cid or ""))
+
+    def _voice_picked(self, row: int, gender) -> None:
+        i = self._line_of_row(row)
+        if i is not None:
+            self._set_line_gender([i], str(gender or ""))
+
+    def _on_line_click(self, row: int, col: int) -> None:
+        """A click on a Speaker / Voice cell opens its drop-down list; on ▶
+        it plays the line."""
+        if self._filling or self.project is None:
+            return
+        if col in (L_SPK, L_VOICE):
+            it = self.line_table.item(row, col)
+            if it is not None:
+                self.line_table.editItem(it)
+        elif col == L_PLAY:
+            i = self._line_of_row(row)
+            if i is not None:
+                self._on_preview_line(i)
 
     def _selected_line_indexes(self) -> list[int]:
         out = []
@@ -700,12 +968,16 @@ class DubTab(QWidget):
     def _build_glossary(self) -> QWidget:
         w = QWidget()
         v = QVBoxLayout(w)
-        v.addWidget(QLabel(tr("dub.context", "Story context (sent with every translation request):")))
+        lbl = QLabel(tr("dub.context", "Story context (sent with every translation request):"))
+        lbl.setWordWrap(True)
+        v.addWidget(lbl)
         self.context_edit = QPlainTextEdit()
         self.context_edit.setMaximumHeight(120)
         self.context_edit.textChanged.connect(self._on_context_changed)
         v.addWidget(self.context_edit)
-        v.addWidget(QLabel(tr("dub.glossary", "Glossary — names and terms are always written this way:")))
+        lbl = QLabel(tr("dub.glossary", "Glossary — names and terms are always written this way:"))
+        lbl.setWordWrap(True)
+        v.addWidget(lbl)
         self.gloss_table = QTableWidget(0, 3)
         self.gloss_table.setHorizontalHeaderLabels([
             tr("dub.g.src", "Original"), tr("dub.g.tgt", "Translation"),
@@ -714,14 +986,14 @@ class DubTab(QWidget):
             QHeaderView.ResizeMode.Stretch)
         self.gloss_table.cellChanged.connect(self._on_gloss_cell)
         v.addWidget(self.gloss_table, 1)
-        row = QHBoxLayout()
+        holder = dw.clear_widget()         # the buttons wrap on a narrow panel
+        row = FlowLayout(holder, spacing=6)
         b = QPushButton(tr("dub.g.add", "Add term"))
         b.clicked.connect(self._on_gloss_add)
         row.addWidget(b)
         b = QPushButton(tr("dub.g.del", "Remove selected"))
         b.clicked.connect(self._on_gloss_del)
         row.addWidget(b)
-        row.addStretch(1)
         self.save_series_btn = QPushButton(tr("dub.g.save_series", "Save cast && glossary to series"))
         self.save_series_btn.setToolTip(tr(
             "dub.g.save_series.tip",
@@ -729,15 +1001,20 @@ class DubTab(QWidget):
             "remembered for the next episodes. Also happens automatically on export."))
         self.save_series_btn.clicked.connect(self._on_save_series)
         row.addWidget(self.save_series_btn)
+        v.addWidget(holder)
         note = QLabel(tr("dub.g.rerun", "After editing, run the Translate task again."))
         note.setStyleSheet("color: #8b949e;")
-        row.addWidget(note)
-        v.addLayout(row)
+        note.setWordWrap(True)
+        v.addWidget(note)
         return w
 
     def _build_output(self) -> QWidget:
         w = QWidget()
-        f = QFormLayout(w)
+        # scrolls in a short window instead of squeezing the Output file box
+        body = QWidget()
+        scroll_page(w).addWidget(body)
+        f = QFormLayout(body)
+        f.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)   # narrow panel
         self.music_spin = QDoubleSpinBox()
         self.music_spin.setRange(-30.0, 12.0)
         self.music_spin.setSuffix(" dB")
@@ -776,7 +1053,8 @@ class DubTab(QWidget):
         holder = QWidget()
         holder.setLayout(out_row)
         f.addRow(tr("dub.output", "Output file:"), holder)
-        btns = QHBoxLayout()
+        bh = QWidget()
+        btns = FlowLayout(bh, spacing=6)          # they wrap on a narrow panel
         self.play_out_btn = QPushButton(tr("dub.play_out", "Play dubbed video"))
         self.play_out_btn.clicked.connect(self._on_play_output)
         btns.addWidget(self.play_out_btn)
@@ -786,9 +1064,6 @@ class DubTab(QWidget):
         self.srt_btn = QPushButton(tr("dub.export_srt", "Export .srt only"))
         self.srt_btn.clicked.connect(self._on_export_srt)
         btns.addWidget(self.srt_btn)
-        btns.addStretch(1)
-        bh = QWidget()
-        bh.setLayout(btns)
         f.addRow("", bh)
         self.out_info = QLabel("")
         self.out_info.setWordWrap(True)
@@ -2011,6 +2286,10 @@ class DubTab(QWidget):
             if it is not None and not (self.project and self.project.steps[_sid].get("note")):
                 it.setToolTip(0, tr("dub.step." + _sid, _label))
         self._update_idle_hint()
+        if self.project is not None and self.project.lines and not self._busy:
+            # the Lines cells' words (Voice, Fit, tooltips) in the new language
+            # (a run rebuilds them when it ends)
+            self._fill_lines()
 
     def _engine_combo(self, value: str) -> QComboBox:
         cb = QComboBox()
@@ -2052,7 +2331,8 @@ class DubTab(QWidget):
                              + ("\n" + tr("dub.g.check", "Not sure: play the sample and check.")
                                 if unsure else ""))
                 if unsure:
-                    g.setStyleSheet(f"QComboBox {{ background-color: {_UNSURE_COLOR}; }}")
+                    g.setStyleSheet("QComboBox { background-color: "
+                                    f"{theme.css_rgba(_UNSURE_COLOR)}; }}")
                 self.char_table.setCellWidget(r, C_GENDER, g)
                 self.char_table.setItem(r, C_LINES, _ro(str(ch.line_count)))
                 self.char_table.setItem(r, C_TALK, _ro(f"{ch.talk_seconds:.0f}s"))
@@ -2098,84 +2378,99 @@ class DubTab(QWidget):
         h.addStretch(1)
         return w
 
-    def _speaker_combo(self, current: str) -> QComboBox:
-        cb = QComboBox()
-        p = self.project
-        for ch in (p.characters if p else []):
-            cb.addItem(f"{ch.label()} ({ch.id})", ch.id)
-        i = cb.findData(current)
-        if i < 0:
-            cb.addItem(current, current)
-            i = cb.count() - 1
-        cb.setCurrentIndex(i)
-        return cb
-
     def _fill_lines(self, *_a) -> None:
         p = self.project
+        t = self.line_table
         self._filling = True
+        t.setUpdatesEnabled(False)
         try:
-            self.line_table.setRowCount(0)
+            t.setRowCount(0)
+            self._row_of = {}
             if p is None:
                 return
             only = self.problems_check.isChecked()
-            r = 0
-            for i, ln in enumerate(p.lines):
-                shortened = self._shortened(ln)
-                if only and ln.status not in _FIT_COLOR and not ln.review and not shortened:
-                    continue
-                self.line_table.insertRow(r)
-                num = _ro(("⚑ " if ln.review else "") + str(i + 1))
-                num.setData(Qt.ItemDataRole.UserRole, i)
-                if ln.review:
-                    num.setToolTip(self._review_text(ln.review))
-                    num.setBackground(QColor(_REVIEW_COLOR))
-                self.line_table.setItem(r, L_NUM, num)
-                self.line_table.setItem(r, L_START, _ro(_fmt_t(ln.start)))
-                self.line_table.setItem(r, L_END, _ro(_fmt_t(ln.end)))
-                cb = self._speaker_combo(ln.speaker)
-                cb.currentIndexChanged.connect(
-                    lambda _x, idx=i, c=cb: self._set_line_speaker(idx, c.currentData()))
-                self.line_table.setCellWidget(r, L_SPK, cb)
-                self.line_table.setCellWidget(r, L_VOICE, self._voice_combo(i))
-                src = _ro(ln.source)
-                tip = []
-                if ln.heard:
-                    # a misheard word was corrected before translating
-                    tip.append(tr("dub.l.heard", "Recognised as: {heard}")
-                               .replace("{heard}", ln.heard))
-                if getattr(ln, "on_screen", False):
-                    tip.append(tr("dub.l.on_screen",
-                                  "Words taken from the video's own subtitle"))
-                if ln.review:
-                    tip.append(self._review_text(ln.review))
-                if ln.skip:
-                    # left out by the user: struck through, not dubbed
-                    f = src.font()
-                    f.setStrikeOut(True)
-                    src.setFont(f)
-                    tip.append(tr("dub.l.skipped", "Left out: nobody says this "
-                                                   "(right-click → Put the line back)"))
-                if tip:
-                    src.setToolTip("\n".join(tip))
-                self.line_table.setItem(r, L_SRC, src)
-                txt = QTableWidgetItem(ln.text)
-                if shortened:
-                    # the dub says less than the translation: show what is missing
-                    txt.setToolTip(tr("dub.l.shortened",
-                                      "Shortened to fit the timing. Whole translation "
-                                      "(the subtitles show it):") + f"\n{ln.full_text}")
-                    txt.setBackground(QColor(_SHORT_COLOR))
-                self.line_table.setItem(r, L_TXT, txt)
-                self.line_table.setItem(r, L_FIT, self._fit_item(i))
-                play = QToolButton()
-                play.setText("▶")
-                play.setToolTip(tr("dub.l.preview", "Hear this line in the character's dub voice"))
-                play.clicked.connect(lambda _=False, idx=i: self._on_preview_line(idx))
-                self.line_table.setCellWidget(r, L_PLAY, play)
-                r += 1
-            self.line_table.resizeRowsToContents()
+            shown = [i for i, ln in enumerate(p.lines)
+                     if not only or ln.status in _FIT_COLOR or ln.review or self._shortened(ln)]
+            t.setRowCount(len(shown))
+            for r, i in enumerate(shown):
+                self._set_line_row(r, i)
+                self._row_of[i] = r
+            # the columns' widths first, then every row's height once (they
+            # were measured twice when opening at 1440 px: +0.7 s)
+            self._fit_line_columns(rows=False)
+            t.resizeRowsToContents()
+        finally:
+            t.setUpdatesEnabled(True)
+            self._filling = False
+
+    def _refresh_line_rows(self, lines: list[int]) -> None:
+        """Rebuild only these lines' rows (one changed voice / speaker): the
+        whole table took minutes on a long dub."""
+        p = self.project
+        if p is None:
+            return
+        rows = [(self._row_of[i], i) for i in lines
+                if i in self._row_of and i < len(p.lines)]
+        if not rows:
+            return
+        self._filling = True
+        try:
+            for r, i in rows:
+                if self._line_of_row(r) == i:
+                    self._set_line_row(r, i)
+                    self.line_table.resizeRowToContents(r)
         finally:
             self._filling = False
+
+    def _set_line_row(self, r: int, i: int) -> None:
+        """Every cell of table row r from line i."""
+        p = self.project
+        t = self.line_table
+        ln = p.lines[i]
+        shortened = self._shortened(ln)
+        num = _ro(("⚑ " if ln.review else "") + str(i + 1))
+        num.setData(Qt.ItemDataRole.UserRole, i)
+        if ln.review:
+            num.setToolTip(self._review_text(ln.review))
+            num.setBackground(theme.rgba(_REVIEW_COLOR))
+        t.setItem(r, L_NUM, num)
+        t.setItem(r, L_START, _ro(_fmt_t(ln.start)))
+        t.setItem(r, L_END, _ro(_fmt_t(ln.end)))
+        t.setItem(r, L_SPK, self._speaker_item(i))
+        t.setItem(r, L_VOICE, self._voice_item(i))
+        src = _ro(ln.source)
+        tip = []
+        if ln.heard:
+            # a misheard word was corrected before translating
+            tip.append(tr("dub.l.heard", "Recognised as: {heard}")
+                       .replace("{heard}", ln.heard))
+        if getattr(ln, "on_screen", False):
+            tip.append(tr("dub.l.on_screen",
+                          "Words taken from the video's own subtitle"))
+        if ln.review:
+            tip.append(self._review_text(ln.review))
+        if ln.skip:
+            # left out by the user: struck through, not dubbed
+            f = src.font()
+            f.setStrikeOut(True)
+            src.setFont(f)
+            tip.append(tr("dub.l.skipped", "Left out: nobody says this "
+                                           "(right-click → Put the line back)"))
+        if tip:
+            src.setToolTip("\n".join(tip))
+        t.setItem(r, L_SRC, src)
+        txt = QTableWidgetItem(ln.text)
+        if shortened:
+            # the dub says less than the translation: show what is missing
+            txt.setToolTip(tr("dub.l.shortened",
+                              "Shortened to fit the timing. Whole translation "
+                              "(the subtitles show it):") + f"\n{ln.full_text}")
+            txt.setBackground(theme.rgba(_SHORT_COLOR))
+        t.setItem(r, L_TXT, txt)
+        t.setItem(r, L_FIT, self._fit_item(i))
+        play = _ro("")
+        play.setToolTip(tr("dub.l.preview", "Hear this line in the character's dub voice"))
+        t.setItem(r, L_PLAY, play)
 
     @staticmethod
     def _shortened(ln) -> bool:
@@ -2197,8 +2492,9 @@ class DubTab(QWidget):
                                "⚑ Only a character's name: check that someone really says it "
                                "here (the recogniser sometimes writes out the names it was given)."),
             "foreign_script": tr("dub.l.review.script",
-                                 "⚑ The translation still has words the dub voice cannot read: "
-                                 "write them in the target script."),
+                                 "⚑ The translation still has words in another language, which "
+                                 "the dub voice cannot read: this line keeps the original voice. "
+                                 "To dub it, write it in the target language."),
             "glossary": tr("dub.l.review.glossary",
                            "⚑ A name or term in this line is not written as in the Glossary: "
                            "check the translation."),
@@ -2220,6 +2516,8 @@ class DubTab(QWidget):
             text = f"⚠ {ln.needed:.1f}/{slot:.1f}s"
         elif ln.status == "failed":
             text = tr("dub.fit.failed", "TTS failed")
+        elif ln.status == "original":
+            text = tr("dub.fit.original", "original voice")
         elif ln.status == "ok":
             text = f"✔ {ln.needed:.1f}/{slot:.1f}s" if ln.needed else "✔"
         else:
@@ -2233,7 +2531,7 @@ class DubTab(QWidget):
                       + ("\n" + tr("dub.fit.speed", "Spoken {x}× faster to fit its time")
                          .replace("{x}", f"{ln.speed:.2f}") if fast else ""))
         if ln.status in _FIT_COLOR:
-            it.setBackground(QColor(_FIT_COLOR[ln.status]))
+            it.setBackground(theme.rgba(_FIT_COLOR[ln.status]))
         return it
 
     def _fill_glossary(self) -> None:
@@ -2297,7 +2595,8 @@ class DubTab(QWidget):
                 changed = True
         if changed:
             p.invalidate_from("synthesize")   # only these lines are re-voiced
-            QTimer.singleShot(0, self._fill_lines)
+            # only their rows: the whole table took minutes on a long dub
+            QTimer.singleShot(0, lambda r=list(rows): self._refresh_line_rows(r))
             self._refresh_tasks()
 
     def _on_char_cell(self, r: int, c: int) -> None:
@@ -2343,6 +2642,8 @@ class DubTab(QWidget):
             ln.speaker, ln.tts_key = cid, ""
             p.recount()
             p.invalidate_from("synthesize")
+            # its row shows the new speaker (and "Like character ♂/♀" for them)
+            QTimer.singleShot(0, lambda: self._refresh_line_rows([i]))
             self._refresh_tasks()
 
     def _on_line_cell(self, r: int, c: int) -> None:
@@ -2389,7 +2690,8 @@ class DubTab(QWidget):
 
     def _on_line_dclick(self, r: int, c: int) -> None:
         num = self.line_table.item(r, L_NUM)
-        if num is None or self.project is None or c in (L_TXT, L_SPK):
+        # (Speaker / Voice / ▶ cells: their click opens the list / plays)
+        if num is None or self.project is None or c in (L_TXT, L_SPK, L_VOICE, L_PLAY):
             return
         ln = self.project.lines[int(num.data(Qt.ItemDataRole.UserRole))]
         main = self.ctx.main

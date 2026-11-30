@@ -1581,6 +1581,12 @@ def _run_async(coro):
     try:
         return asyncio.run(coro)
     except RuntimeError:
+        # only when asyncio.run would not start it: a RuntimeError the
+        # coroutine itself raised (CancelledError is one) is the answer, and
+        # running it again said only "cannot reuse already awaited coroutine"
+        import inspect
+        if inspect.getcoroutinestate(coro) != inspect.CORO_CREATED:
+            raise
         loop = asyncio.new_event_loop()
         try:
             return loop.run_until_complete(coro)
@@ -1692,6 +1698,40 @@ def _rate_to_speed(rate: str) -> float:
         return 1.0
 
 
+def _edge_time_limit(text: str) -> int:
+    """Seconds one Edge request may take: a line normally comes back in
+    1-4 s, a long one in under 10."""
+    return min(60, 30 + len(text or "") // 20)
+
+
+async def _edge_bounded(coro, limit: float, cancel: threading.Event | None):
+    """Await an Edge request for at most `limit` seconds, and stop it as soon
+    as `cancel` is set. edge-tts gives its websocket no read timeout (aiohttp
+    drops the session's 60 s read limit once a websocket opens), so a request
+    the service never answers waited forever: one hung from 18:42 on
+    27 Nov, the dub could not finish, and Stop waited for it too."""
+    task = asyncio.ensure_future(coro)
+    loop = asyncio.get_running_loop()
+    end = loop.time() + limit
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=0.5)
+            if done:
+                return task.result()
+            if cancel is not None and cancel.is_set():
+                return None              # the caller's _check_cancel says so
+            if loop.time() >= end:
+                raise TimeoutError(f"no answer within {limit} s")
+    finally:
+        if not task.done():
+            task.cancel()
+            try:
+                # closing the websocket: aiohttp gives it 10 s at most
+                await asyncio.wait({task}, timeout=15)
+            except BaseException:
+                pass
+
+
 def _synth_edge(text: str, out_wav: str, voice: str, rate: str, pitch: str,
                 volume: str, cancel: threading.Event | None) -> str:
     try:
@@ -1703,11 +1743,12 @@ def _synth_edge(text: str, out_wav: str, voice: str, rate: str, pitch: str,
         ) from e
     voice = voice or _DEFAULT_EDGE_VOICE
     tmp_mp3 = out_wav + ".edge.mp3"
+    limit = _edge_time_limit(text)
     try:
         comm = edge_tts.Communicate(text, voice, rate=rate or "+0%",
                                     pitch=pitch or "+0Hz",
                                     volume=volume or "+0%")
-        _run_async(comm.save(tmp_mp3))
+        _run_async(_edge_bounded(comm.save(tmp_mp3), limit, cancel))
         _check_cancel(cancel)
         if not os.path.isfile(tmp_mp3) or os.path.getsize(tmp_mp3) == 0:
             raise AppError(
@@ -1717,6 +1758,11 @@ def _synth_edge(text: str, out_wav: str, voice: str, rate: str, pitch: str,
         return _to_24k_mono_wav(tmp_mp3, out_wav, cancel=cancel)
     except (AppError, CancelledError):
         raise
+    except TimeoutError as e:
+        raise AppError(
+            f"Edge TTS synthesis failed: the voice service did not answer within {limit} s",
+            f"ការបង្កើតសំឡេងតាម Edge TTS បរាជ័យ៖ សេវាសំឡេងមិនបានឆ្លើយក្នុងរយៈពេល {limit} វិនាទី",
+        ) from e
     except Exception as e:
         raise AppError(
             f"Edge TTS synthesis failed: {e}",

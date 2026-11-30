@@ -50,7 +50,67 @@ _YT_CHANNELS = "https://www.googleapis.com/youtube/v3/channels"
 _YT_SCOPES = "https://www.googleapis.com/auth/youtube.upload " \
              "https://www.googleapis.com/auth/youtube.readonly"
 _FB_GRAPH = "https://graph.facebook.com/v21.0"
-_FB_VIDEO = "https://graph-video.facebook.com/v21.0"
+# uploads go to the normal host: Meta deprecated graph-video.facebook.com
+# for video uploads (Video API docs, checked 27 Nov 2026)
+_FB_VIDEO = _FB_GRAPH
+
+
+def _fb_error(status: int, j: dict, text: str, en_head: str, km_head: str) -> AppError:
+    """A Graph API refusal in plain words (English and Khmer): what it means
+    and what to do, Facebook's own words after it. The user's real ones: 25
+    Nov "Cannot call API for app … on behalf of user …" (code 200), 21 Nov
+    "Unsupported get request. Object with ID … does not exist, cannot be
+    loaded due to missing permissions" (code 100)."""
+    e = j.get("error") if isinstance(j, dict) else None
+    e = e if isinstance(e, dict) else {}
+    try:
+        code, sub = int(e.get("code") or 0), int(e.get("error_subcode") or 0)
+    except (TypeError, ValueError):
+        code, sub = 0, 0
+    said = str(e.get("message") or (text or "")[:300] or f"HTTP {status}")
+    low = said.lower()
+    if code == 190 or sub in (458, 459, 460, 463, 464, 467, 492):
+        en = ("Facebook no longer accepts the saved Page token (it expired, was taken "
+              "back, or the password changed). Make a new Page access token (Publish → "
+              "Facebook Page → Set… says how) and paste it there.")
+        km = ("Facebook លែងទទួល Page token ដែលបានរក្សាទុកហើយ (ផុតកំណត់ ត្រូវបានដកវិញ "
+              "ឬពាក្យសម្ងាត់ត្រូវបានប្ដូរ)។ សូមបង្កើត Page access token ថ្មី (ការបង្ហោះ → "
+              "Facebook Page → Set… ប្រាប់របៀប) ហើយបិទភ្ជាប់វានៅទីនោះ។")
+    elif code == 100 and any(w in low for w in ("does not exist", "unsupported get",
+                                                 "missing permission")):
+        en = ("Facebook cannot find this Page with the saved token. Check the Page ID "
+              "(on the Page: About → Page transparency), and that the token is the "
+              "Page's own token, not your personal one.")
+        km = ("Facebook រកមិនឃើញ Page នេះជាមួយ token ដែលបានរក្សាទុកទេ។ សូមពិនិត្យ "
+              "Page ID (នៅលើ Page៖ About → Page transparency) ហើយថា token នោះជា token "
+              "របស់ Page ផ្ទាល់ មិនមែន token ផ្ទាល់ខ្លួនរបស់អ្នកទេ។")
+    elif code in (10, 3) or 200 <= code <= 299 or "permission" in low \
+            or "cannot call api" in low:
+        en = ("Facebook refused: the saved token may not post videos to this Page. Make "
+              "a new Page access token with the permissions pages_show_list, "
+              "pages_read_engagement and pages_manage_posts, from a Facebook account "
+              "that can post on the Page and has a role in the app (an app in "
+              "Development mode works only for its own roles).")
+        km = ("Facebook បានបដិសេធ៖ token ដែលបានរក្សាទុកមិនមានសិទ្ធិបង្ហោះវីដេអូទៅ Page "
+              "នេះទេ។ សូមបង្កើត Page access token ថ្មីដែលមានសិទ្ធិ pages_show_list, "
+              "pages_read_engagement និង pages_manage_posts ពីគណនី Facebook ដែលអាច "
+              "បង្ហោះលើ Page នោះ និងមានតួនាទីក្នុង app (app ក្នុង Development mode "
+              "ដំណើរការតែសម្រាប់អ្នកមានតួនាទីក្នុង app ប៉ុណ្ណោះ)។")
+    elif code in (4, 17, 32, 613) or e.get("is_transient") or status >= 500:
+        en = "Facebook is busy or limiting requests right now. Try again a little later."
+        km = "Facebook កំពុងរវល់ ឬកំណត់ចំនួនសំណើពេលនេះ។ សូមព្យាយាមម្ដងទៀតបន្តិចក្រោយ។"
+    elif code == 368:
+        en = ("Facebook has blocked posting from this account or Page for a while. "
+              "Look at the Page's notifications on Facebook.")
+        km = ("Facebook បានរារាំងការបង្ហោះពីគណនី ឬ Page នេះមួយរយៈ។ "
+              "សូមមើលការជូនដំណឹងរបស់ Page នៅលើ Facebook។")
+    else:
+        en, km = "Facebook refused it.", "Facebook បានបដិសេធ។"
+    err = AppError(f"{en_head}: {en} (Facebook said: {said})",
+                   f"{km_head}៖ {km} (Facebook៖ {said})")
+    err.retryable = status >= 500 or bool(e.get("is_transient"))
+    err.fb_code = code
+    return err
 _CHUNK = 8 * 1024 * 1024
 PRIVACY = ["private", "unlisted", "public"]
 
@@ -422,10 +482,13 @@ class FacebookPage:
         pid, tok = self.page()
         r = requests.get(f"{_FB_GRAPH}/{pid}", params={"fields": "name", "access_token": tok},
                          timeout=30)
-        if r.status_code != 200:
-            raise AppError(f"Facebook: {r.json().get('error', {}).get('message', r.text[:200])}",
-                           "Facebook មិនទទួលស្គាល់ Page ID ឬ token នេះទេ។")
-        return r.json().get("name", pid)
+        try:
+            j = r.json() if r.content else {}
+        except ValueError:
+            j = {}
+        if r.status_code != 200 or "error" in j:
+            raise _fb_error(r.status_code, j, r.text, "Facebook", "Facebook")
+        return j.get("name", pid)
 
     def upload(self, video: str, meta: Metadata, publish_now: bool = False,
                thumbnail: str = "", progress: ProgressFn | None = None,
@@ -458,12 +521,8 @@ class FacebookPage:
             except ValueError:          # an HTML error page from a proxy / 5xx
                 j = {}
             if r.status_code != 200 or "error" in j:
-                msg = (j.get("error") or {}).get("message") or r.text[:300]
-                exc = AppError(f"Facebook upload failed: {msg}",
-                               f"ការផ្ទុកឡើង Facebook បរាជ័យ៖ {msg}")
-                exc.retryable = r.status_code >= 500 or bool(
-                    (j.get("error") or {}).get("is_transient"))
-                raise exc
+                raise _fb_error(r.status_code, j, r.text, "Facebook upload failed",
+                                "ការផ្ទុកឡើង Facebook បរាជ័យ")
             return j
 
         waiter = cancel or threading.Event()
@@ -596,4 +655,25 @@ if __name__ == "__main__":
         raise AssertionError("too soon must be refused")
     except AppError:
         pass
+    # uploads use graph.facebook.com (graph-video.facebook.com is deprecated)
+    assert _FB_VIDEO.startswith("https://graph.facebook.com/"), _FB_VIDEO
+    # Facebook's refusals in plain words: the user's two real ones, an
+    # expired token, and a busy server (retried)
+    e = _fb_error(400, {"error": {"code": 200, "message": "Cannot call API for app "
+                                  "1923241148848111 on behalf of user 2074970563171300"}},
+                  "", "Facebook upload failed", "ការផ្ទុកឡើង Facebook បរាជ័យ")
+    assert "pages_manage_posts" in e.en and "may not post videos" in e.en, e.en
+    assert "Cannot call API" in e.en and "pages_manage_posts" in e.km, e.km
+    assert "publish_video" not in e.en and not e.retryable
+    e = _fb_error(400, {"error": {"code": 100, "error_subcode": 33, "message":
+                                  "Unsupported get request. Object with ID '61596194994543' "
+                                  "does not exist, cannot be loaded due to missing "
+                                  "permissions"}}, "", "Facebook", "Facebook")
+    assert e.en.startswith("Facebook: Facebook cannot find this Page") and "Page ID" in e.km, e.en
+    e = _fb_error(400, {"error": {"code": 190, "error_subcode": 463,
+                                  "message": "Error validating access token: Session has "
+                                             "expired"}}, "", "Facebook", "Facebook")
+    assert "no longer accepts the saved Page token" in e.en, e.en
+    e = _fb_error(503, {}, "<html>busy</html>", "Facebook upload failed", "x")
+    assert e.retryable and "busy" in e.en, e.en
     print("PASS")

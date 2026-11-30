@@ -8,8 +8,9 @@ the UI at import time.
 from __future__ import annotations
 
 import os
+import threading
 
-from PySide6.QtCore import Qt, QUrl, Signal, Slot
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QDockWidget,
     QHBoxLayout,
     QHeaderView,
+    QLayout,
     QLabel,
     QMessageBox,
     QPlainTextEdit,
@@ -31,6 +33,7 @@ from PySide6.QtWidgets import (
 
 from app.core.i18n import pick, tr, tr_text
 from app.core.logger import LOG_BUS, get_logger
+from app.ui import theme
 
 log = get_logger("ui.widgets")
 
@@ -52,6 +55,90 @@ def scroll_page(page: QWidget) -> QVBoxLayout:
     scroll.setWidget(body)
     outer.addWidget(scroll)
     return QVBoxLayout(body)
+
+
+class FlowLayout(QLayout):
+    """Widgets in a row that wraps onto the next row when there is no room
+    (Qt's flow layout example), right-aligned on request. A row of buttons
+    then never runs off a narrow panel: in Khmer at a 1100 px window the
+    Dub tab's error panel cut off its Continue / Cancel (2026-11-27)."""
+
+    def __init__(self, parent: QWidget | None = None, spacing: int = 8,
+                 right: bool = False):
+        super().__init__(parent)
+        self._items: list = []
+        self._space = spacing
+        self._right = right
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, i: int):
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i: int):
+        return self._items.pop(i) if 0 <= i < len(self._items) else None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._place(QRect(0, 0, width, 0), only_measure=True)
+
+    def setGeometry(self, rect) -> None:
+        super().setGeometry(rect)
+        self._place(rect, only_measure=False)
+
+    def sizeHint(self) -> QSize:
+        """One row of everything shown (what it would like)."""
+        shown = [it for it in self._items if not it.isEmpty()]
+        if not shown:
+            return QSize(0, 0)
+        w = sum(it.sizeHint().width() for it in shown) + self._space * (len(shown) - 1)
+        h = max(it.sizeHint().height() for it in shown)
+        return QSize(w, h)
+
+    def minimumSize(self) -> QSize:
+        """The widest single widget: everything else can wrap."""
+        size = QSize(0, 0)
+        for it in self._items:
+            if not it.isEmpty():
+                size = size.expandedTo(it.minimumSize())
+        return size
+
+    def _place(self, rect, only_measure: bool) -> int:
+        rows: list[list] = [[]]
+        width = 0
+        for it in self._items:
+            if it.isEmpty():
+                continue
+            w = it.sizeHint().width()
+            if rows[-1] and width + self._space + w > rect.width():
+                rows.append([])
+                width = 0
+            width += (self._space if rows[-1] else 0) + w
+            rows[-1].append(it)
+        y = rect.y()
+        for row in rows:
+            if not row:
+                continue
+            h = max(it.sizeHint().height() for it in row)
+            used = sum(it.sizeHint().width() for it in row) + self._space * (len(row) - 1)
+            x = rect.x() + (rect.width() - used if self._right else 0)
+            if not only_measure:
+                for it in row:
+                    sh = it.sizeHint()
+                    it.setGeometry(QRect(QPoint(x, y), sh))
+                    x += sh.width() + self._space
+            y += h + self._space
+        return max(0, y - rect.y() - self._space)
 
 
 # ---------------------------------------------------------------------------
@@ -95,9 +182,13 @@ def parse_mmss_d(text: str) -> float:
 
 class ConsoleDock(QDockWidget):
     """Bottom dock showing LOG_BUS lines. LOG_BUS publishes from arbitrary
-    threads, so lines are bridged through a queued Signal to the UI thread."""
+    threads, so lines are bridged through a queued Signal to the UI thread.
+    Lines that arrive together (a task's progress, a burst of AI notes) are
+    added in one go: one by one, each was laid out and scrolled to on its
+    own (3,000 lines: 0.88 s of a frozen window)."""
 
     _line_received = Signal(str)
+    _flush_due = Signal()
 
     MAX_BLOCKS = 5000
 
@@ -144,14 +235,30 @@ class ConsoleDock(QDockWidget):
         # Queued connection: publisher may be any thread.
         self._line_received.connect(self._append_line,
                                     Qt.ConnectionType.QueuedConnection)
+        self._pending: list[str] = []
+        self._pending_lock = threading.Lock()
+        self._flush_due.connect(self._flush, Qt.ConnectionType.QueuedConnection)
         LOG_BUS.subscribe(self._on_bus_line)
-        for line in LOG_BUS.tail(500):
-            self._text.appendPlainText(line)
+        earlier = LOG_BUS.tail(500)
+        if earlier:
+            self._text.appendPlainText("\n".join(earlier))
         self.destroyed.connect(lambda *_: LOG_BUS.unsubscribe(self._on_bus_line))
 
-    # called from arbitrary threads
+    # called from arbitrary threads: kept until the UI thread's next turn,
+    # then every line that came meanwhile is added at once
     def _on_bus_line(self, line: str) -> None:
-        self._line_received.emit(line)
+        with self._pending_lock:
+            first = not self._pending
+            self._pending.append(line)
+        if first:
+            self._flush_due.emit()
+
+    @Slot()
+    def _flush(self) -> None:
+        with self._pending_lock:
+            lines, self._pending = self._pending, []
+        if lines:
+            self._append_line("\n".join(lines[-self.MAX_BLOCKS:]))
 
     @Slot(str)
     def _append_line(self, line: str) -> None:
@@ -418,7 +525,7 @@ class TimelineGrid(QTableWidget):
         slot = max(0.0, self._cell_seconds(row, self.COL_END)
                    - self._cell_seconds(row, self.COL_START))
         warn = not fits
-        brush = QBrush(QColor(WARN_BG)) if warn else QBrush(Qt.BrushStyle.NoBrush)
+        brush = QBrush(theme.rgba(WARN_BG)) if warn else QBrush(Qt.BrushStyle.NoBrush)
         tip = ""
         if warn:
             tip = (tr("timeline.overlong",
