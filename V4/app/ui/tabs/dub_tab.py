@@ -65,7 +65,7 @@ from app.ui import theme
 from app.ui.run_panel import RunPanel, _fmt_bytes, _fmt_clock, _keep_awake  # noqa: F401
 from app.ui.run_panel import FIX_IN_SETTINGS, ask_no_key, no_ai_key, open_settings
 from app.ui.langs import LANGS
-from app.ui.widgets import FlowLayout, ProgressRow, scroll_page
+from app.ui.widgets import FlowLayout, ProgressRow, ReflowGrid, scroll_page
 from app.ui.workers import FnWorker
 
 if TYPE_CHECKING:
@@ -441,34 +441,32 @@ class DubTab(QWidget):
         self.style_edit.setPlaceholderText(
             tr("dub.style.ph", "Optional style, e.g. 'casual, young people' or 'royal court drama'"))
 
-        grid.addWidget(QLabel(tr("dub.target", "Dub into:")), 0, 0)
-        grid.addWidget(self.tgt_combo, 0, 1)
-        grid.addWidget(QLabel(tr("dub.source", "Spoken language:")), 0, 2)
-        grid.addWidget(self.src_combo, 0, 3)
-        grid.addWidget(QLabel(tr("dub.whisper", "Whisper model:")), 0, 4)
-        grid.addWidget(self.whisper_combo, 0, 5)
-        grid.addWidget(QLabel(tr("dub.speakers", "Characters:")), 0, 6)
-        grid.addWidget(self.spk_spin, 0, 7)
-        grid.addWidget(QLabel(tr("dub.voices", "Voices:")), 1, 0)
-        grid.addWidget(self.voice_mode, 1, 1)
-        grid.addWidget(QLabel(tr("dub.quality", "Translation:")), 1, 2)
-        grid.addWidget(self.quality_combo, 1, 3)
-        grid.addWidget(QLabel(tr("dub.tempo", "Max speed-up:")), 1, 4)
-        grid.addWidget(self.tempo_spin, 1, 5)
-        grid.addWidget(self.demucs_check, 1, 6, 1, 2)
-        grid.addWidget(QLabel(tr("dub.series", "Series:")), 2, 0)
-        grid.addWidget(self.series_combo, 2, 1)
-        grid.addWidget(self.tm_check, 2, 2, 1, 2)
-        grid.addWidget(QLabel(tr("dub.style", "Style:")), 2, 4)
-        grid.addWidget(self.style_edit, 2, 5, 1, 3)
-        grid.addWidget(QLabel(tr("dub.background", "Background:")), 3, 0)
-        grid.addWidget(self.bg_combo, 3, 1)
-        grid.addWidget(self.vary_check, 3, 2, 1, 2)
-        grid.addWidget(self.cuts_check, 3, 4, 1, 4)
+        # 4 label + field pairs a row on a wide window, fewer on a narrow
+        # one (30 Nov: the 4-pair rows needed 1,356 px — wider than a laptop)
+        lab = lambda key, text: QLabel(tr(key, text))   # noqa: E731
+        self._opt_reflow = ReflowGrid(opt_box, grid, [
+            (lab("dub.target", "Dub into:"), self.tgt_combo, 1),
+            (lab("dub.source", "Spoken language:"), self.src_combo, 1),
+            (lab("dub.whisper", "Whisper model:"), self.whisper_combo, 1),
+            (lab("dub.speakers", "Characters:"), self.spk_spin, 1),
+            (lab("dub.voices", "Voices:"), self.voice_mode, 1),
+            (lab("dub.quality", "Translation:"), self.quality_combo, 1),
+            (lab("dub.tempo", "Max speed-up:"), self.tempo_spin, 1),
+            (None, self.demucs_check, 1),
+            (lab("dub.series", "Series:"), self.series_combo, 1),
+            (None, self.tm_check, 1),
+            (lab("dub.style", "Style:"), self.style_edit, 2),
+            (lab("dub.background", "Background:"), self.bg_combo, 1),
+            (None, self.vary_check, 1),
+            (None, self.cuts_check, 2),
+        ])
         root.addWidget(opt_box)
 
         # ---------------- actions ------------------------------------------
-        act = QHBoxLayout()
+        # a row that wraps on a narrow window (in Khmer the four buttons
+        # need 835 px)
+        act_box = QWidget()
+        act = FlowLayout(act_box, spacing=8)
         self.run_all_btn = QPushButton(tr("dub.run_all2", "▶  Translate && dub whole video"))
         self.run_all_btn.setToolTip(tr(
             "dub.run_all.tip", "Runs every task below in order: listen, find the speakers "
@@ -486,8 +484,7 @@ class DubTab(QWidget):
         self.save_btn = QPushButton(tr("dub.save", "Save edits"))
         self.save_btn.clicked.connect(self._save_project)
         act.addWidget(self.save_btn)
-        act.addStretch(1)
-        root.addLayout(act)
+        root.addWidget(act_box)
         # installs / sample imports: a plain progress row; the dub itself:
         # the run panel, which stays on screen when it ends
         self.progress_row = ProgressRow(tr("dub.working", "Dubbing"))
@@ -967,7 +964,9 @@ class DubTab(QWidget):
 
     def _build_glossary(self) -> QWidget:
         w = QWidget()
-        v = QVBoxLayout(w)
+        # scrolls in a short window: its 283 px set the height of the whole
+        # Characters / Lines / Glossary / Output card (30 Nov, small laptops)
+        v = scroll_page(w)
         lbl = QLabel(tr("dub.context", "Story context (sent with every translation request):"))
         lbl.setWordWrap(True)
         v.addWidget(lbl)

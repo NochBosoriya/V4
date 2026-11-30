@@ -67,6 +67,7 @@ from app.core.logger import get_logger
 from app.core.paths import fonts_dir
 from app.ui.workers import FnWorker
 from app.ui import theme as _theme
+from app.ui.widgets import FlowLayout
 
 if TYPE_CHECKING:
     from app.ui.context import AppContext
@@ -115,6 +116,18 @@ def _msg(en: str, km: str = "") -> str:
 
 
 # --- defensive ProgressRow adapters ------------------------------------------
+
+def _pair(*widgets: QWidget) -> QWidget:
+    """Widgets kept side by side (a label and its number box) inside a row
+    that wraps on a narrow window."""
+    w = QWidget()
+    h = QHBoxLayout(w)
+    h.setContentsMargins(0, 0, 0, 0)
+    h.setSpacing(4)
+    for x in widgets:
+        h.addWidget(x)
+    return w
+
 
 def _make_progress_row(label: str) -> QWidget:
     from app.ui import widgets as W
@@ -517,7 +530,7 @@ class _ImageCanvas(QLabel):
         self._rubber = QRubberBand(QRubberBand.Shape.Rectangle, self)
         self._origin = QPoint()
         self._dragging = False
-        self.setMinimumSize(320, 320)
+        self.setMinimumSize(240, 180)       # fits a small laptop screen
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setStyleSheet("background: #0d1117; border: 1px solid #30363d;")
 
@@ -1015,7 +1028,8 @@ class OverlayTab(QWidget):
         self.blur_table.setHorizontalHeaderLabels(["x", "y", "w", "h"])
         self.blur_table.setMaximumHeight(140)
         bl.addWidget(self.blur_table)
-        blr = QHBoxLayout()
+        blr_holder = QWidget()
+        blr = FlowLayout(blr_holder, spacing=6)          # wraps on a narrow window
         pick_btn = QPushButton(tr("overlay.draw_blur", "Draw on the preview"))
         pick_btn.setToolTip(tr("overlay.draw_blur_tip", "Then drag a box over the area to blur"))
         pick_btn.clicked.connect(self._on_pick_blur_region)
@@ -1026,8 +1040,7 @@ class OverlayTab(QWidget):
         del_btn = QPushButton(tr("overlay.del_region", "Remove selected"))
         del_btn.clicked.connect(self._del_blur_row)
         blr.addWidget(del_btn)
-        blr.addStretch(1)
-        bl.addLayout(blr)
+        bl.addWidget(blr_holder)
         srow = QHBoxLayout()
         srow.addWidget(QLabel(tr("overlay.strength", "Strength:")))
         self.blur_strength = QSpinBox()
@@ -1668,8 +1681,7 @@ class OverlayTab(QWidget):
         form.addRow(tr("poster.stroke", "Stroke:"), stroke_holder)
 
         shadow_holder = QWidget()
-        shh = QHBoxLayout(shadow_holder)
-        shh.setContentsMargins(0, 0, 0, 0)
+        shh = FlowLayout(shadow_holder, spacing=6)      # wraps on a narrow window
         self.shadow_btn = _ColorButton("#000000cc", allow_alpha=True)
         self.shadow_btn.color_changed.connect(
             lambda c: self._spec_change("shadow_color", c))
@@ -1681,9 +1693,9 @@ class OverlayTab(QWidget):
             wdg.valueChanged.connect(self._on_shadow_offset)
         self.shadow_blur.valueChanged.connect(
             lambda v: self._spec_change("shadow_blur", int(v)))
-        shh.addWidget(QLabel("dx")); shh.addWidget(self.shadow_dx)
-        shh.addWidget(QLabel("dy")); shh.addWidget(self.shadow_dy)
-        shh.addWidget(QLabel(tr("poster.blur", "blur"))); shh.addWidget(self.shadow_blur)
+        shh.addWidget(_pair(QLabel("dx"), self.shadow_dx))
+        shh.addWidget(_pair(QLabel("dy"), self.shadow_dy))
+        shh.addWidget(_pair(QLabel(tr("poster.blur", "blur")), self.shadow_blur))
         form.addRow(tr("poster.shadow", "Shadow:"), shadow_holder)
 
         glow_holder = QWidget()

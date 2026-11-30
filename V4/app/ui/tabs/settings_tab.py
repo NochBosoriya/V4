@@ -1167,7 +1167,8 @@ class SettingsTab(QWidget):
         main = getattr(self.ctx, "main", None)
         tabs = getattr(main, "tabs", None)
         for i in range(tabs.count() if tabs is not None else 0):
-            busy = getattr(tabs.widget(i), "busy_reason", None)
+            page = getattr(tabs.widget(i), "tab_page", tabs.widget(i))
+            busy = getattr(page, "busy_reason", None)
             reason = busy() if callable(busy) else ""
             if reason:
                 return reason

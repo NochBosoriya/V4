@@ -374,6 +374,13 @@ class ExportTab(QWidget):
         self.btn_resume = QPushButton(tr("export.queue.resume", "Resume interrupted"), q_box)
         self.btn_resume.clicked.connect(self._resume_interrupted)
         q_btns.addWidget(self.btn_resume)
+        self.btn_clear_done = QPushButton(tr("export.queue.clear_done", "Clear done"), q_box)
+        self.btn_clear_done.setToolTip(tr(
+            "export.queue.clear_done.tip",
+            "Take the finished jobs off this list. The exported videos stay where they "
+            "were saved; jobs that failed or are still waiting stay in the queue."))
+        self.btn_clear_done.clicked.connect(self._clear_done)
+        q_btns.addWidget(self.btn_clear_done)
         q_btns.addStretch(1)
         self.queue_status = QLabel("", q_box)
         q_btns.addWidget(self.queue_status)
@@ -911,6 +918,7 @@ class ExportTab(QWidget):
             from app.ui.tabs.overlay_tab import OverlayTab
             for i in range(tabs.count()):
                 tab = tabs.widget(i)
+                tab = getattr(tab, "tab_page", tab)      # inside its scroll area
                 if isinstance(tab, OverlayTab):
                     try:
                         return tab.overlay_config()
@@ -1276,6 +1284,29 @@ class ExportTab(QWidget):
             except Exception as exc:
                 log.warning("queue cancel failed: %s", exc)
         self.queue_status.setText(tr("export.queue.cancelling", "Cancelling..."))
+
+    def _clear_done(self) -> None:
+        """Finished jobs off the list (and out of the saved queue); the files
+        they made are not touched. Safe while the queue runs: it works on its
+        own copy of the list, and the running job is not done yet."""
+        q = self._queue
+        if q is None:                     # every row on the list comes from the queue
+            return
+        before = len(getattr(q, "jobs", []) or [])
+        try:
+            q.clear_done()
+        except Exception as exc:
+            QMessageBox.warning(self, tr("export.error", "Export error"), _err_text(exc))
+            return
+        keep = list(q.jobs)
+        removed = before - len(keep)
+        self.job_table.setRowCount(0)
+        self._job_rows = {}
+        for job in keep:
+            self._add_job_row(job)
+        self.queue_status.setText(
+            tr("export.queue.cleared", "{n} finished jobs cleared from the list.")
+            .replace("{n}", str(removed)))
 
     def _resume_interrupted(self) -> None:
         try:

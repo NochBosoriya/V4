@@ -10,12 +10,15 @@ from __future__ import annotations
 import os
 import threading
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, QUrl, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QComboBox,
     QDockWidget,
+    QFormLayout,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLayout,
@@ -201,12 +204,15 @@ class ConsoleDock(QDockWidget):
         )
 
         body = QWidget(self)
-        lay = QVBoxLayout(body)
-        lay.setContentsMargins(4, 4, 4, 4)
-        lay.setSpacing(4)
+        # the log, with Clear and Auto-scroll in a column beside it: as a row
+        # above it they took 34 px of a small laptop's height (30 Nov)
+        lay = QHBoxLayout(body)
+        lay.setContentsMargins(4, 2, 4, 4)
+        lay.setSpacing(6)
 
-        bar = QHBoxLayout()
+        bar = QVBoxLayout()
         bar.setContentsMargins(0, 0, 0, 0)
+        bar.setSpacing(4)
         self._clear_btn = QPushButton(tr("console.clear", "Clear"), body)
         self._clear_btn.setMaximumWidth(90)
         self._autoscroll = QCheckBox(tr("console.autoscroll", "Auto-scroll"), body)
@@ -214,7 +220,6 @@ class ConsoleDock(QDockWidget):
         bar.addWidget(self._clear_btn)
         bar.addWidget(self._autoscroll)
         bar.addStretch(1)
-        lay.addLayout(bar)
 
         self._text = QPlainTextEdit(body)
         self._text.setReadOnly(True)
@@ -229,6 +234,7 @@ class ConsoleDock(QDockWidget):
             " border: 1px solid #30363d; border-radius: 6px; }"
         )
         lay.addWidget(self._text, 1)
+        lay.addLayout(bar)
         self.setWidget(body)
 
         self._clear_btn.clicked.connect(self._text.clear)
@@ -708,3 +714,123 @@ class ProgressRow(QWidget):
         if self._hide_on_done:
             self.hide()
         self.done.emit()
+
+
+# ---------------------------------------------------------------------------
+# fitting small screens (30 Nov)
+# ---------------------------------------------------------------------------
+class _PopupWidth(QObject):
+    """Before a dropdown opens: its list as wide as its longest choice (the
+    closed dropdown may be narrower than that, see fit_combos)."""
+
+    def eventFilter(self, obj, event):  # noqa: N802 (Qt override)
+        if isinstance(obj, QComboBox) and event.type() in (
+                QEvent.Type.MouseButtonPress, QEvent.Type.KeyPress):
+            view = obj.view()
+            need = view.sizeHintForColumn(0) + 32
+            view.setMinimumWidth(max(obj.width(), need))
+        return False
+
+
+_POPUP_WIDTH = None
+
+
+def fit_combos(root: QWidget, max_px: int = 240, chars: int = 16) -> int:
+    """Dropdowns under `root` that would be wider than `max_px` to show their
+    longest choice stop sizing themselves to it: in Dubbing settings
+    "Balanced: AI review, meaning check of changed lines" and the voice
+    choices made one row need 1,356 px, wider than a laptop screen. They keep
+    `chars` characters and take the room a layout gives them; the open list
+    still shows every choice in full. Returns how many changed."""
+    global _POPUP_WIDTH
+    if _POPUP_WIDTH is None:
+        _POPUP_WIDTH = _PopupWidth()
+    n = 0
+    for cb in root.findChildren(QComboBox):
+        if cb.property("fit_done"):
+            continue
+        if cb.minimumSizeHint().width() <= max_px and not cb.isEditable():
+            continue
+        cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        cb.setMinimumContentsLength(chars)
+        cb.installEventFilter(_POPUP_WIDTH)
+        cb.setProperty("fit_done", True)
+        n += 1
+    return n
+
+
+def fit_page(root: QWidget) -> None:
+    """A tab page made to fit small screens: long dropdowns stop widening it
+    (fit_combos), and a form whose field has no room puts its label above the
+    field instead of beside it (wide windows look as before)."""
+    fit_combos(root)
+    for form in root.findChildren(QFormLayout):
+        if form.rowWrapPolicy() == QFormLayout.RowWrapPolicy.DontWrapRows:
+            form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+
+
+class ReflowGrid(QObject):
+    """Label + field pairs in a QGridLayout that re-flow on a narrow window:
+    4 pairs a row, then 3, 2, 1 (Dubbing settings put 4 in a row whatever the
+    width). `items`: (label or None, field, pairs it spans). Follows the
+    window's width: the grid itself never gets narrower than its own rows
+    (a page in a scroll area keeps at least its minimum width), so its own
+    width would never ask for fewer pairs."""
+
+    def __init__(self, host: QWidget, grid: QGridLayout, items: list,
+                 steps: tuple = ((1250, 4), (940, 3), (800, 2))):
+        super().__init__(host)
+        self._host, self._grid, self._items, self._steps = host, grid, items, steps
+        self._cols = 0
+        self._window: QWidget | None = None
+        host.installEventFilter(self)
+        self.place(self._pairs_for(1400))
+
+    def _pairs_for(self, width: int) -> int:
+        for min_w, pairs in self._steps:
+            if width >= min_w:
+                return pairs
+        return 1
+
+    def _width(self) -> int:
+        win = self._host.window()
+        if win is not self._window and win is not self._host:
+            if self._window is not None:
+                self._window.removeEventFilter(self)
+            self._window = win
+            win.installEventFilter(self)
+        return win.width() if win is not self._host else self._host.width()
+
+    def eventFilter(self, obj, event):  # noqa: N802 (Qt override)
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.Show) and (
+                obj is self._host or obj is self._window):
+            pairs = self._pairs_for(self._width())
+            if pairs != self._cols:
+                self.place(pairs)
+        return False
+
+    def place(self, pairs: int) -> None:
+        g = self._grid
+        for label, field, _span in self._items:
+            for w in (label, field):
+                if w is not None:
+                    g.removeWidget(w)
+        for c in range(g.columnCount()):
+            g.setColumnStretch(c, 0)
+        row = slot = 0
+        for label, field, span in self._items:
+            span = max(1, min(span, pairs))
+            if slot + span > pairs:
+                row, slot = row + 1, 0
+            col = slot * 2
+            if label is not None:
+                g.addWidget(label, row, col)
+                g.addWidget(field, row, col + 1, 1, span * 2 - 1)
+            else:
+                g.addWidget(field, row, col, 1, span * 2)
+            slot += span
+            if slot >= pairs:
+                row, slot = row + 1, 0
+        for p in range(pairs):
+            g.setColumnStretch(p * 2 + 1, 1)
+        self._cols = pairs

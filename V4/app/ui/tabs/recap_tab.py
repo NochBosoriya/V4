@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QToolButton,
@@ -783,8 +785,16 @@ class RecapTab(QWidget):
 
         left_holder = QWidget()
         left_holder.setLayout(left)
-        left_holder.setMaximumWidth(380)
-        root.addWidget(left_holder)
+        # the controls scroll in a short window (30 Nov: they set the tab's
+        # 503 px height, more than a small laptop gives it)
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        left_scroll.setWidget(left_holder)
+        left_scroll.setMaximumWidth(392)
+        left_scroll.setMinimumWidth(left_holder.minimumSizeHint().width() + 12)
+        root.addWidget(left_scroll)
 
         # ------------------------------------------------ right: timeline
         right = QVBoxLayout()

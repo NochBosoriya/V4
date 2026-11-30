@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import traceback
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QComboBox,
+    QFrame,
     QLabel,
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -20,7 +22,7 @@ from PySide6.QtWidgets import (
 from app.core.i18n import get_language, set_language, tr
 from app.core.logger import get_logger
 from app.ui.context import AppContext
-from app.ui.widgets import ConsoleDock, VideoPreview
+from app.ui.widgets import ConsoleDock, VideoPreview, fit_page
 from app.ui.workers import FnWorker
 from app.version import BUILD_DATE, __version__
 
@@ -65,6 +67,77 @@ class _ErrorPage(QWidget):
         lay.addStretch(1)
 
 
+class _PageScroll(QScrollArea):
+    """A tab's page, scrolled when the window is smaller than the page needs
+    (30 Nov: on a 1366x768 laptop at 125 % the app gets about 1093x582, and
+    the tabs needed up to 754x524 plus the console — the window ran off the
+    screen). The page fills the window whenever it fits. Attributes the
+    scroll area lacks are the page's (busy_reason, retranslate…)."""
+
+    def __init__(self, page: QWidget, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("pageScroll")
+        # sized here, not by QScrollArea: with word-wrapped text on a page
+        # it made the page its *preferred* height (the Dub tab scrolled at
+        # 1366x728 with room to spare); a page gets the window's size, or
+        # its minimum when that is bigger — as before, scrolling only then
+        self.setWidgetResizable(False)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setStyleSheet("QScrollArea#pageScroll { background: transparent; border: none; }")
+        self.viewport().setAutoFillBackground(False)
+        self.setWidget(page)
+        page.installEventFilter(self)
+        self.viewport().installEventFilter(self)
+
+    @property
+    def tab_page(self) -> QWidget:
+        return self.widget()
+
+    def _fit(self) -> None:
+        page = self.widget()
+        if page is None:
+            return
+        need = page.minimumSizeHint().expandedTo(page.minimumSize())
+        room = self.viewport().size()
+        w, h = max(room.width(), need.width()), max(room.height(), need.height())
+        if (page.width(), page.height()) != (w, h):
+            page.resize(w, h)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        super().resizeEvent(event)
+        self._fit()
+
+    def eventFilter(self, obj, event):  # noqa: N802 (Qt override)
+        if (obj is self.widget() and event.type() == QEvent.Type.LayoutRequest) or (
+                obj is self.viewport() and event.type() == QEvent.Type.Resize):
+            QTimer.singleShot(0, self._fit)
+        return super().eventFilter(obj, event)
+
+    def __getattr__(self, name: str):
+        page = self.widget()
+        if page is None or name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(page, name)
+
+
+def _screen_fit(want_w: int, want_h: int) -> tuple[int, int, bool]:
+    """The starting window size on this screen: what was asked, within the
+    screen's free area (the taskbar left out, room for the title bar), and
+    whether the screen is small enough to start maximized."""
+    from PySide6.QtGui import QGuiApplication
+    scr = QGuiApplication.primaryScreen()
+    if scr is None:
+        return want_w, want_h, False
+    free = scr.availableGeometry()
+    w = min(want_w, free.width() - 16)
+    h = min(want_h, free.height() - 48)
+    small = free.width() < 1300 or free.height() < 760
+    return max(_MIN_W, w), max(_MIN_H, h), small
+
+
+_MIN_W, _MIN_H = 760, 480
+
+
 class MainWindow(QMainWindow):
     def __init__(self, ctx: AppContext):
         super().__init__()
@@ -72,8 +145,11 @@ class MainWindow(QMainWindow):
         ctx.main = self
 
         self.setWindowTitle(f"RecapStudio {__version__}")
-        self.resize(1440, 860)
-        self.setMinimumSize(1100, 700)
+        # the window fits small laptop screens: each tab scrolls when the
+        # window is smaller than it (it used to need at least 1100x700)
+        w, h, self.start_maximized = _screen_fit(1440, 860)
+        self.resize(w, h)
+        self.setMinimumSize(_MIN_W, _MIN_H)
 
         # Shared preview player, routed to by AppContext.open_in_preview.
         # Kept unparented-to-layout until a tab adopts it; hidden by default.
@@ -103,6 +179,11 @@ class MainWindow(QMainWindow):
         self.lang_combo.currentIndexChanged.connect(self._on_language_changed)
         corner_lay.addWidget(self.lang_combo)
         self.tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
+        self._corner = corner
+        # tabs that do not fit: compact first, then scroll arrows (_fit_tab_bar)
+        self.tabs.tabBar().setUsesScrollButtons(True)
+        self._tabs_compact = False
+        self._tabs_normal_w = 0
 
         # ---------------- console dock ----------------
         self.console = ConsoleDock(self)
@@ -181,12 +262,18 @@ class MainWindow(QMainWindow):
             err = traceback.format_exc()
             log.error("tab %s failed to load:\n%s", cls_name, err)
             page = _ErrorPage(label, err, self.tabs)
+        fit_page(page)
         old = self.tabs.widget(index)
         self.tabs.removeTab(index)
-        self.tabs.insertTab(index, page, label)
+        self.tabs.insertTab(index, _PageScroll(page, self.tabs), label)
         self.tabs.setCurrentIndex(index)
         if old is not None:
             old.deleteLater()
+
+    def page_at(self, index: int) -> QWidget | None:
+        """The tab page at `index` (inside its scroll area)."""
+        w = self.tabs.widget(index)
+        return getattr(w, "tab_page", w)
 
     def select_tab_by_key(self, key: str) -> bool:
         """Switch to a tab by short key ("dub") or tr key ("tab.dub")."""
@@ -207,7 +294,7 @@ class MainWindow(QMainWindow):
                 current = self.tabs.currentIndex()
                 self._ensure_tab_built(i)
                 self.tabs.setCurrentIndex(current)
-                return self.tabs.widget(i)
+                return self.page_at(i)
         return None
 
     # ------------------------------------------------------------------
@@ -237,7 +324,7 @@ class MainWindow(QMainWindow):
                 if i < self.tabs.count():
                     self.tabs.setTabText(i, tr(tr_key, default))
             for i in range(self.tabs.count()):
-                hook = getattr(self.tabs.widget(i), "retranslate", None)
+                hook = getattr(self.page_at(i), "retranslate", None)
                 if callable(hook):
                     try:
                         hook()
@@ -251,6 +338,9 @@ class MainWindow(QMainWindow):
         finally:
             self.setUpdatesEnabled(True)
         log.info("interface language: %s (%d texts switched, no restart)", new, n)
+        # the tab names changed width: measured again with the normal padding
+        self._set_tabs_compact(False)
+        QTimer.singleShot(0, self._fit_tab_bar)
 
     # ------------------------------------------------------------------
     # status bar helpers
@@ -339,20 +429,44 @@ class MainWindow(QMainWindow):
                                    else tr("status.idle", "Idle"))
 
     # ------------------------------------------------------------------
+    def _set_tabs_compact(self, on: bool) -> None:
+        self.tabs.tabBar().setStyleSheet(
+            "QTabBar::tab { padding: 9px 9px 7px 9px; margin: 0px 1px; }" if on else "")
+        self._tabs_compact = on
+
+    def _fit_tab_bar(self) -> None:
+        """The main tabs on a narrow window (30 Nov: the window may now be as
+        narrow as 760 px; the tabs need 822 px in English, 940 in Khmer):
+        half the padding when they do not fit; scroll arrows beyond that."""
+        bar = self.tabs.tabBar()
+        room = self.tabs.width() - self._corner.sizeHint().width() - 8
+        if not self._tabs_compact:
+            self._tabs_normal_w = bar.sizeHint().width()
+        want = self._tabs_normal_w > room
+        if want != self._tabs_compact:
+            self._set_tabs_compact(want)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        super().resizeEvent(event)
+        self._fit_tab_bar()
+
     def showEvent(self, event) -> None:  # noqa: N802 (Qt override)
         super().showEvent(event)
         if not getattr(self, "_docks_sized", False):
             # a compact console to start with (four log lines; drag to
             # resize): the Dub tab's monitor needs the height
             self._docks_sized = True
-            QTimer.singleShot(0, lambda: self.resizeDocks([self.console], [120],
+            # on a short screen a smaller console (two lines): the tabs need
+            # the height more
+            h = max(70, min(120, int(self.height() * 0.15)))
+            QTimer.singleShot(0, lambda: self.resizeDocks([self.console], [h],
                                                           Qt.Orientation.Vertical))
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt override)
         # a long dub must not end on one stray click: ask first (its
         # finished work is saved either way)
         for i in range(self.tabs.count()):
-            busy = getattr(self.tabs.widget(i), "busy_reason", None)
+            busy = getattr(self.page_at(i), "busy_reason", None)
             reason = busy() if callable(busy) else ""
             if reason:
                 ans = QMessageBox.question(

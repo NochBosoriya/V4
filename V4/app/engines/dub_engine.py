@@ -24,6 +24,7 @@ demucs, edge_tts and the local TTS engines) are lazy-imported.
 from __future__ import annotations
 
 import hashlib
+import heapq
 import importlib
 import importlib.util
 import json
@@ -230,11 +231,29 @@ def ai_batches_at_once(config) -> int:
 # while later lines are still being voiced, every _REWORD_EVERY voiced lines
 _OVERLAP_MIN_LINES = 150
 _REWORD_EVERY = 100
-# Synthesize, when the voice service turns lines down: a line that failed is
-# sent again this many times at once (3 tries each) while the lines after it
-# wait to be checked, and the last rounds of tries stop after this long
-_TTS_RESENDS = 3
-_TTS_RETRY_S = 600.0
+# Synthesize with Edge (#58, measured 30 Nov): Microsoft cuts ~70% of Khmer
+# requests about 3 s in (close 1006, "No audio was received") at any pace —
+# 1, 8 or 16 at once alike, pauses and keep-alives change nothing — so the
+# lines go out this many at once and a cut line goes straight back into the
+# queue, lowest line first. 4 at once with pauses and a one-at-a-time retry
+# took a 3,023-line dub 6 hours; this way about 35 minutes.
+_EDGE_AT_ONCE = 16
+_TTS_MAX_TRIES = 40      # Edge tries per line (0.8^40: never at 20% voiced)
+_TTS_MAX_TRIES_OTHER = 3  # other engines fail the same way every time
+_TTS_STALL_S = 180.0     # nothing at all voiced this long: the service is down
+_TTS_RESPEAK_TRIES = 10  # a faster re-voicing (0.75^10: ~6% left stretched)
+# the service turning the connection itself away (403/429, no connection),
+# unlike a cut: fewer requests for a while
+_TTS_BACKOFF_S = (5.0, 10.0, 20.0, 40.0, 60.0)
+def _turned_away(msg: str) -> bool:
+    """The voice service refused the connection itself (blocked, too many
+    requests, no internet) — not a dropped request."""
+    m = (msg or "").lower()
+    return any(w in m for w in ("403", "429", "too many", "cannot connect",
+                                "handshake", "connection refused", "getaddrinfo",
+                                "unreachable", "forbidden"))
+
+
 _FAST_MARGIN = 0.1   # speed-up past COMFORT_TEMPO not worth rewording a line for
 # Bumped when the translation prompts change: cached drafts of an older
 # version are translated again instead of reused.
@@ -5132,10 +5151,12 @@ class DubEngine:
             path = p.sub("tts", f"fast_{i:05d}.wav")
             key = f"{self._line_key(p, ln)}@{speed}"
             data = None
-            # Edge drops requests in bursts ("No audio was received", at any
-            # rate, 2026-11-16: 6 lines of one dub): tried again like the
-            # normal voicing, else the line was time-stretched (a warble)
-            for attempt, wait in enumerate((1.5, 3.0, 0.0)):
+            # Edge drops requests ("No audio was received": ~70% of Khmer
+            # requests on 30 Nov, #58): sent again at once, no pause (pauses
+            # never helped), else the line is time-stretched (a warble)
+            tries = _TTS_RESPEAK_TRIES
+            for attempt in range(tries):
+                wait = 0.0 if attempt + 1 < tries else None
                 try:
                     if not (ln.fast_key == key and os.path.isfile(path)):
                         self.synth_text(p, ch, ln.text, path, cancel, ln=ln, speed=speed)
@@ -5148,10 +5169,8 @@ class DubEngine:
                     log.warning("line %d: faster re-voicing attempt %d failed (%s)", i + 1,
                                 attempt + 1, getattr(exc, "en", exc))
                     ln.fast_key = ""
-                    if not wait or (cancel is not None and cancel.wait(wait)):
+                    if wait is None or (cancel is not None and cancel.is_set()):
                         return               # keep the normal-speed clip (stretched later)
-                    if cancel is None:
-                        time.sleep(wait)
             if data is None:
                 return
             if 0 < data.size < speech[i].size:
@@ -5459,7 +5478,10 @@ class DubEngine:
             p.save()
         engines = {self.voice_params(p, c)["engine"] for c in p.characters}
         clone_any = any(self.voice_params(p, c)["clone_ref"] for c in p.characters)
-        workers = 4 if engines <= _NETWORK_ENGINES and not clone_any else 1
+        if engines <= _NETWORK_ENGINES and not clone_any:
+            workers = _EDGE_AT_ONCE if engines <= {"edge"} else 4
+        else:
+            workers = 1
         done_n = [0]
         lock = threading.Lock()
         errors: dict[int, str] = {}
@@ -5482,48 +5504,157 @@ class DubEngine:
         def raw_path(i: int) -> str:
             return p.sub("tts", f"raw_{i:05d}.wav")
 
-        def job(i: int, count: bool = True, waits=(1.5, 3.0, 6.0)) -> None:
-            if cancel is not None and cancel.is_set():
-                return
+        edge = "edge" in engines
+        max_tries = _TTS_MAX_TRIES if edge else _TTS_MAX_TRIES_OTHER
+        state = {"hold_until": 0.0, "strikes": 0, "last_ok": time.monotonic(),
+                 "stalled": "", "sent": 0, "cut": 0}
+
+        def voice_once(i: int, attempt: int) -> str:
+            """One request for line i: 'ok' (or nothing to voice), 'cut' (the
+            service dropped it: send it again), 'refused' (the connection
+            itself was turned away: pause first) or 'fatal' (no engine)."""
             ln = p.lines[i]
             if not ln.text.strip() or i in other_lang:
-                return
+                return "ok"
             key = self._line_key(p, ln)
             if ln.tts_key == key and os.path.isfile(raw_path(i)):
-                pass
-            else:
-                ch = p.character(ln.speaker) or Character(id=ln.speaker)
-                for attempt, wait in enumerate(waits):   # Edge TTS drops requests in bursts
-                    try:
-                        self.synth_text(p, ch, ln.text, raw_path(i), cancel, ln=ln)
-                        ln.tts_key = key
-                        errors.pop(i, None)
-                        break
-                    except CancelledError:
-                        return
-                    except Exception as exc:
-                        errors[i] = getattr(exc, "en", str(exc))
-                        ln.tts_key = ""
-                        log.warning("line %d TTS attempt %d failed: %s", i + 1,
-                                    attempt + 1, errors[i])
-                        # (no wait after the last try: the line is tried
-                        # again later anyway)
-                        if attempt + 1 < len(waits) and waiter.wait(wait):
+                return "ok"
+            ch = p.character(ln.speaker) or Character(id=ln.speaker)
+            try:
+                self.synth_text(p, ch, ln.text, raw_path(i), cancel, ln=ln)
+            except CancelledError:
+                raise
+            except EngineNotAvailable as exc:
+                errors[i] = getattr(exc, "en", str(exc))
+                ln.tts_key = ""
+                return "fatal"
+            except Exception as exc:
+                errors[i] = getattr(exc, "en", str(exc))
+                ln.tts_key = ""
+                log.warning("line %d TTS attempt %d failed: %s", i + 1, attempt, errors[i])
+                return "refused" if _turned_away(errors[i]) else "cut"
+            ln.tts_key = key
+            errors.pop(i, None)
+            return "ok"
+
+        def voice_all(indexes, count: bool = True, watch=None) -> None:
+            """Voice `indexes`, `workers` requests at once: each free worker
+            takes the lowest line not voiced yet, and a line the service drops
+            goes straight back into the queue (#58: no pause — waiting never
+            made the next try likelier; a lone retry thread with 3/6/12 s
+            pauses took 2 of the 6 hours of a 3,023-line dub). A line is
+            passed over after max_tries; everything stops when nothing at all
+            was voiced for _TTS_STALL_S. `watch(settled, final)` runs on this
+            thread every 0.3 s and once at the end (rewording while voicing)."""
+            todo = sorted(set(indexes))
+            heap = list(todo)
+            tries: dict[int, int] = {}
+            settled: set[int] = set()
+            busy = [0]
+            cond = threading.Condition()
+            halt = threading.Event()
+            state["last_ok"] = time.monotonic()
+            state["stalled"] = ""
+
+            def stopping() -> bool:
+                return waiter.is_set() or halt.is_set() or bool(state["stalled"])
+
+            def worker() -> None:
+                while True:
+                    with cond:
+                        while not heap:
+                            if busy[0] == 0 or stopping():
+                                return
+                            cond.wait(0.3)
+                        if stopping():
                             return
-            if not count:
-                return
-            with lock:
-                done_n[0] += 1
-                _emit(progress, 0.85 * done_n[0] / max(1, n),
-                      f"Voicing line {done_n[0]}/{n}")
+                        i = heapq.heappop(heap)
+                        busy[0] += 1
+                        tries[i] = attempt = tries.get(i, 0) + 1
+                    hold = state["hold_until"] - time.monotonic()
+                    res = "skip"
+                    if hold <= 0 or not waiter.wait(hold):
+                        try:
+                            res = voice_once(i, attempt)
+                        except CancelledError:
+                            res = "skip"
+                        except Exception as exc:          # anything else: like a drop
+                            errors[i] = str(exc)
+                            res = "cut"
+                    with cond:
+                        busy[0] -= 1
+                        now = time.monotonic()
+                        if res == "skip":                 # stopped: tried again next run
+                            heapq.heappush(heap, i)
+                        elif res == "ok":
+                            state["sent"] += 1
+                            settled.add(i)
+                            state["last_ok"] = now
+                            state["strikes"] = 0
+                            if count:
+                                done_n[0] += 1
+                                _emit(progress, 0.85 * done_n[0] / max(1, n),
+                                      f"Voicing line {done_n[0]}/{n}")
+                        elif res == "fatal":
+                            settled.add(i)
+                            state["stalled"] = errors.get(i, "") or "no voice engine"
+                        else:
+                            state["sent"] += 1
+                            state["cut"] += 1
+                            if res == "refused":
+                                k = min(state["strikes"], len(_TTS_BACKOFF_S) - 1)
+                                state["strikes"] += 1
+                                state["hold_until"] = max(state["hold_until"],
+                                                          now + _TTS_BACKOFF_S[k])
+                            if attempt >= max_tries:
+                                settled.add(i)            # passed over: original voice
+                            else:
+                                heapq.heappush(heap, i)
+                            if now - state["last_ok"] > _TTS_STALL_S:
+                                state["stalled"] = errors.get(i, "") or "no answer"
+                        cond.notify_all()
+
+            threads = [threading.Thread(target=worker, name=f"tts{k}", daemon=True)
+                       for k in range(max(1, min(workers, len(todo))))]
+            for t in threads:
+                t.start()
+            noted, sent0, cut0 = time.monotonic(), state["sent"], state["cut"]
+            try:
+                while any(t.is_alive() for t in threads):
+                    if watch is not None:
+                        with cond:
+                            snap = set(settled)
+                        watch(snap, False)
+                    if time.monotonic() - noted >= 60.0:
+                        sent, cut = state["sent"] - sent0, state["cut"] - cut0
+                        if cut:
+                            LOG_BUS.publish(
+                                f"[dub] voiced {len(settled)}/{len(todo)} lines; the voice "
+                                f"service dropped {cut} of {sent} requests in the last "
+                                f"minute ({100 * cut // max(1, sent)}%) — each is sent "
+                                f"again at once")
+                        noted, sent0, cut0 = time.monotonic(), state["sent"], state["cut"]
+                    waiter.wait(0.3)
+                _check_cancel(cancel)
+                if watch is not None:
+                    watch(set(settled), True)
+            finally:
+                halt.set()
+                for t in threads:
+                    t.join(timeout=20)
+            missing = [i for i in todo if i not in settled]
+            if missing and state["stalled"] and not waiter.is_set():
+                for i in missing:
+                    errors.setdefault(i, state["stalled"])
+                    p.lines[i].tts_key = ""
+                LOG_BUS.publish(
+                    f"[dub] the voice service voiced nothing for "
+                    f"{_TTS_STALL_S / 60:.0f} minutes ({state['stalled']}): "
+                    f"{len(missing)} lines not voiced keep the original voice — "
+                    f"redo Speak later to voice them")
 
         def run(indexes) -> None:
-            if workers > 1:
-                with ThreadPoolExecutor(max_workers=workers) as ex:
-                    list(ex.map(job, indexes))
-            else:
-                for i in indexes:
-                    job(i)
+            voice_all(indexes, count=False)
 
         sr = ap._TTS_SR
         # TTS / voice conversion pad ~0.2 s before and ~0.8 s after the
@@ -5543,96 +5674,43 @@ class DubEngine:
 
         early: list[int] = []        # reworded while later lines were being voiced
         reworded: set[int] = set()   # every line given to the first rewording so far
-        if workers > 1 and p.options.auto_shorten and n >= _OVERLAP_MIN_LINES:
-            # the voice service and the AI at work at the same time: lines
-            # found too long near the start are reworded while later lines
-            # are voiced (a 1-hour dub waited 25 min for its rewordings after
-            # its voices were done). Whether a line is too long depends only
-            # on the lines before it, so these are the lines the step would
-            # pick anyway.
-            # (a line tried again has a thread of its own: in `ex` it would
-            # wait behind every line not voiced yet)
-            with ThreadPoolExecutor(max_workers=workers) as ex, \
-                    ThreadPoolExecutor(max_workers=1) as again:
-                futures = [ex.submit(job, i) for i in range(n)]
-                resent: dict[int, int] = {}
-                try:
-                    ready = scanned = 0
-                    while True:
-                        # lines voiced in a row from the start. A failed one
-                        # is tried again at once, a few times: while it waits
-                        # no line after it is checked (on 27 Nov Edge turned
-                        # down ~half the requests, line 363 failed 3 times,
-                        # and all the rewording waited for the end). One that
-                        # still fails is passed over (Chinese left in it is
-                        # never voiced): without it the lines after it can
-                        # only seem shorter, and the check after the voicing
-                        # finds the ones missed
-                        while ready < n and futures[ready].done():
-                            if ready in errors and not waiter.is_set() \
-                                    and resent.get(ready, 0) < _TTS_RESENDS:
-                                resent[ready] = resent.get(ready, 0) + 1
-                                futures[ready] = again.submit(job, ready, False,
-                                                              (3.0, 6.0, 12.0))
-                                break
-                            ready += 1
-                        finished = all(f.done() for f in futures)
-                        if ready - scanned >= _REWORD_EVERY or (finished and ready > scanned):
-                            measure(range(scanned, ready))
-                            scanned = ready
-                            found = {i: c for i, c in self._too_long(
-                                         p, {i: s for i, s in speech.items() if i < ready},
-                                         sr).items() if i not in reworded}
-                            if found:
-                                reworded |= set(found)
-                                _emit(progress, 0.85 * done_n[0] / max(1, n),
-                                      f"Rewording {len(found)} lines that are too long")
-                                got = self._ai_shorten(p, found, cancel)
-                                if got and p.options.quality in _REVIEWED:
-                                    self._check_meaning(p, got, cancel, shortened=True)
-                                early += got
-                        if finished or waiter.wait(0.3):
-                            break
-                except BaseException:
-                    for f in futures:
-                        f.cancel()          # the voices not started yet
-                    raise
-        else:
-            run(range(n))
+        front = {"ready": 0, "scanned": 0}
+
+        def reword_while_voicing(settled: set[int], final: bool) -> None:
+            """The voice service and the AI at work at the same time: lines
+            found too long near the start are reworded while later lines are
+            voiced (a 1-hour dub waited 25 min for its rewordings after its
+            voices were done). Whether a line is too long depends only on the
+            lines before it, so these are the lines the step would pick
+            anyway. The lines voiced (or passed over) in a row from the start
+            count; the queue takes the lowest line first, so a dropped line
+            holds this up only until its next try."""
+            ready = front["ready"]
+            while ready < n and ready in settled:
+                ready += 1
+            front["ready"] = ready
+            scanned = front["scanned"]
+            if ready - scanned >= _REWORD_EVERY or (final and ready > scanned):
+                measure(range(scanned, ready))
+                front["scanned"] = ready
+                found = {i: c for i, c in self._too_long(
+                             p, {i: s for i, s in speech.items() if i < ready},
+                             sr).items() if i not in reworded}
+                if found:
+                    reworded.update(found)
+                    _emit(progress, 0.85 * done_n[0] / max(1, n),
+                          f"Rewording {len(found)} lines that are too long")
+                    got = self._ai_shorten(p, found, cancel)
+                    if got and p.options.quality in _REVIEWED:
+                        self._check_meaning(p, got, cancel, shortened=True)
+                    early.extend(got)
+
+        overlap = workers > 1 and p.options.auto_shorten and n >= _OVERLAP_MIN_LINES
+        voice_all(range(n), watch=reword_while_voicing if overlap else None)
         _check_cancel(cancel)
-        # Edge TTS fails in bursts ("No audio was received"): ~30% of requests
-        # for minutes at a time, and on 27 Nov 30-58% for hours, at any
-        # concurrency (one at a time or 20 at once failed alike), some lines
-        # 3-4 times in a row; every try has its own chance. Each round waits
-        # once, then tries every failed line once, all voices at work; the
-        # rounds go on while they still voice lines (5 rounds left 359 of
-        # 5,632 lines to be tried again, some of them ending in the original
-        # voice), and stop after 3 rounds that voice none — the service is
-        # down, or the line is one the voice cannot read (Chinese left in it)
-        rounds = idle = 0
-        give_up = time.monotonic() + _TTS_RETRY_S
-        while errors and idle < 3 and time.monotonic() < give_up:
-            wait = (3.0, 6.0, 12.0, 20.0)[min(rounds, 3)]
-            LOG_BUS.publish(f"[dub] {len(errors)} lines not voiced yet; the voice service "
-                            f"is dropping requests — trying again in {wait:.0f} s")
-            _emit(progress, 0.85, f"Voicing again {len(errors)} lines the voice service "
-                                  f"turned down")
-            if waiter.wait(wait):
-                _check_cancel(cancel)
-            before = len(errors)
-            todo = sorted(errors)
-            if workers > 1 and len(todo) > 1:
-                with ThreadPoolExecutor(max_workers=workers) as ex:
-                    list(ex.map(lambda i: job(i, False, (0.0,)), todo))
-            else:
-                for i in todo:
-                    job(i, count=False, waits=(0.0,))
-            _check_cancel(cancel)
-            rounds += 1
-            idle = 0 if len(errors) < before else idle + 1
         if errors:
-            log.warning("%d lines could not be voiced after %d more rounds: %s",
-                        len(errors), rounds, [i + 1 for i in sorted(errors)][:40])
+            log.warning("%d lines could not be voiced: %s", len(errors),
+                        [i + 1 for i in sorted(errors)][:40])
         if errors and len(errors) >= sum(1 for i, l in enumerate(p.lines)
                                          if l.text.strip() and i not in other_lang):
             first = next(iter(errors.values()))

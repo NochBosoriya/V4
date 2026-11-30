@@ -251,7 +251,11 @@ def run() -> int:
     from app.ui.main_window import MainWindow
 
     win = MainWindow(ctx)
-    win.show()
+    # a small laptop screen: the whole screen from the start
+    if getattr(win, "start_maximized", False):
+        win.showMaximized()
+    else:
+        win.show()
 
     # The main window probes the environment in the background (never on
     # the UI thread); show the dialog only if something is missing.

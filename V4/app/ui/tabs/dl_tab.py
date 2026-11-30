@@ -240,7 +240,8 @@ class DlTab(QWidget):
         sites = QLabel(tr("dl.sites", "YouTube, Bilibili, TikTok, Facebook, Dailymotion and "
                                       "1000+ more sites (yt-dlp)"), self)
         sites.setStyleSheet("color: #8b949e;")
-        opt.addWidget(sites)
+        sites.setWordWrap(True)          # it wrapped nowhere: 450 px on a small laptop
+        opt.addWidget(sites, 1)
         root.addLayout(opt)
 
         # --- scan card ---------------------------------------------------

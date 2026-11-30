@@ -12,7 +12,7 @@ import queue
 import threading
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import (QAbstractListModel, QModelIndex, QObject, QRectF, QSize, Qt,
+from PySide6.QtCore import (QAbstractListModel, QEvent, QModelIndex, QObject, QRectF, QSize, Qt,
                             QTimer, Signal)
 from PySide6.QtGui import (QColor, QFont, QFontMetrics, QImage, QKeySequence, QLinearGradient,
                            QPainter, QPainterPath, QPen, QPixmap)
@@ -793,14 +793,14 @@ class ScanCard(QFrame):
         lay.addStretch(1)
         self.poster = QLabel(w)
         self.poster.setObjectName("dlPoster")
-        self.poster.setFixedSize(448, 252)
+        self.poster.setFixedSize(448, 252)          # smaller on a small screen (_fit_poster)
         self.poster.setAlignment(Qt.AlignCenter)
         lay.addWidget(self.poster, 0, Qt.AlignVCenter)
         self.single_info = QLabel("", w)
         self.single_info.setObjectName("dlHint")
         self.single_info.setWordWrap(True)
         self.single_info.setTextFormat(Qt.RichText)
-        self.single_info.setMinimumWidth(260)
+        self.single_info.setMinimumWidth(220)
         self.single_info.setMaximumWidth(420)
         lay.addWidget(self.single_info, 0, Qt.AlignVCenter)
         lay.addStretch(1)
@@ -975,6 +975,34 @@ class ScanCard(QFrame):
     def resizeEvent(self, ev) -> None:
         super().resizeEvent(ev)
         QTimer.singleShot(0, self._elide_folder)
+
+    def showEvent(self, ev) -> None:  # noqa: N802 (Qt override)
+        super().showEvent(ev)
+        win = self.window()
+        if win is not self and not getattr(self, "_watching", None) is win:
+            self._watching = win
+            win.installEventFilter(self)
+        self._fit_poster()
+
+    def eventFilter(self, obj, ev):  # noqa: N802 (Qt override)
+        if obj is getattr(self, "_watching", None) and ev.type() == QEvent.Resize:
+            self._fit_poster()
+        return super().eventFilter(obj, ev)
+
+    def _fit_poster(self) -> None:
+        """One video's picture sized to the window: 448x252 on a big one,
+        down to 256x144 on a small laptop (30 Nov: the card needed 784 px of
+        width and 288 of height, more than a 1366x768 screen at 125 % gives).
+        It follows the window: the card cannot get smaller than the picture."""
+        win = getattr(self, "_watching", None) or self
+        by_w = win.width() - 2 * 24 - 28 - 220 - 70
+        by_h = (win.height() - 430) * 16 // 9
+        w = max(256, min(448, by_w, by_h))
+        w -= w % 16
+        if w != self.poster.width():
+            self.poster.setFixedSize(w, w * 9 // 16)
+            if self.stack.currentIndex() == 4:
+                self._paint_single()
 
     def set_ask(self, on: bool) -> None:
         self.ask_check.blockSignals(True)
