@@ -23,7 +23,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
-    QRadioButton,
     QTableWidget,
     QTableWidgetItem,
     QTimeEdit,
@@ -115,11 +114,9 @@ class ExportTab(QWidget):
         # ---------------- source ----------------
         src_box = QGroupBox(tr("export.source", "Source"), self)
         src_lay = QHBoxLayout(src_box)
-        self.rb_current = QRadioButton(tr("export.src.current", "Current video"), src_box)
-        self.rb_file = QRadioButton(tr("export.src.pick", "Pick file"), src_box)
-        self.rb_file.setChecked(True)
-        src_lay.addWidget(self.rb_current)
-        src_lay.addWidget(self.rb_file)
+        # no "Current video / Pick file" switch (#89): an empty box gets the
+        # video open in the app; a picked file stays until you pick another
+        self._auto_src = ""               # what was filled in by itself
         self.src_edit = QLineEdit(src_box)
         self.src_edit.setPlaceholderText(tr("export.src.ph", "Video file to export"))
         src_lay.addWidget(self.src_edit, 1)
@@ -130,7 +127,6 @@ class ExportTab(QWidget):
         btn_from_lib.clicked.connect(self._pick_from_library)
         src_lay.addWidget(btn_from_lib)
         root.addWidget(src_box)
-        self.rb_current.toggled.connect(self._current_toggled)
 
         # ---------------- preset editor ----------------
         preset_box = QGroupBox(tr("export.preset", "Export preset"), self)
@@ -188,9 +184,9 @@ class ExportTab(QWidget):
         self.preset_combo = QComboBox(preset_box)
         self.preset_combo.setMinimumWidth(180)
         prow.addWidget(self.preset_combo, 1)
-        btn_load = QPushButton(tr("export.preset.load", "Load"), preset_box)
-        btn_load.clicked.connect(self._load_selected_preset)
-        prow.addWidget(btn_load)
+        self.preset_combo.setToolTip(tr("export.presets.tip",
+                                        "Pick a preset to load its settings."))
+        self.preset_combo.activated.connect(self._load_selected_preset)   # #90: no Load
         btn_save = QPushButton(tr("export.preset.save", "Save preset..."), preset_box)
         btn_save.clicked.connect(self._save_preset)
         prow.addWidget(btn_save)
@@ -227,22 +223,15 @@ class ExportTab(QWidget):
         tgrid.addWidget(self.sub_style_combo, 0, 3)
         self.chk_subs.toggled.connect(self.srt_edit.setEnabled)
         self.chk_subs.toggled.connect(self.btn_srt.setEnabled)
+        self._auto_srt = ""               # the .srt filled in by itself (#91)
+        self.src_edit.textChanged.connect(self._fill_srt)
 
         self.chk_overlay = QCheckBox(
             tr("export.apply_overlay", "Apply overlay config from Overlay tab"), tog_box)
         tgrid.addWidget(self.chk_overlay, 1, 0, 1, 3)
 
-        self.chk_dub = QCheckBox(tr("export.use_dub", "Use dubbed audio"), tog_box)
-        tgrid.addWidget(self.chk_dub, 2, 0)
-        self.dub_edit = QLineEdit(tog_box)
-        self.dub_edit.setPlaceholderText(tr("export.dub.ph", "Dubbed audio file (.wav/.mp3)"))
-        self.dub_edit.setEnabled(False)
-        tgrid.addWidget(self.dub_edit, 2, 1)
-        self.btn_dub = QPushButton(tr("export.dub.pick", "Pick audio"), tog_box)
-        self.btn_dub.setEnabled(False)
-        self.btn_dub.clicked.connect(self._pick_dub)
-        tgrid.addWidget(self.btn_dub, 2, 2)
-        self.chk_dub.toggled.connect(self._dub_toggled)
+        # no "Use dubbed audio" row since 19 Dec: the Dub tab makes the
+        # finished video with the new voices itself
 
         # speed: the whole export (or every episode) plays faster / slower
         tgrid.addWidget(QLabel(tr("export.speed", "Speed")), 3, 0)
@@ -350,7 +339,7 @@ class ExportTab(QWidget):
         self._info_timer.setSingleShot(True)
         self._info_timer.setInterval(350)
         self._info_timer.timeout.connect(self._update_info)
-        for sig in (self.src_edit.textChanged, self.rb_current.toggled,
+        for sig in (self.src_edit.textChanged,
                     self.speed_spin.valueChanged, self.split_len.timeChanged,
                     self.chk_split.toggled, self.recap_edit.textChanged,
                     self.recap_mode.currentIndexChanged):
@@ -371,9 +360,6 @@ class ExportTab(QWidget):
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.clicked.connect(self._cancel_queue)
         q_btns.addWidget(self.btn_cancel)
-        self.btn_resume = QPushButton(tr("export.queue.resume", "Resume interrupted"), q_box)
-        self.btn_resume.clicked.connect(self._resume_interrupted)
-        q_btns.addWidget(self.btn_resume)
         self.btn_clear_done = QPushButton(tr("export.queue.clear_done", "Clear done"), q_box)
         self.btn_clear_done.setToolTip(tr(
             "export.queue.clear_done.tip",
@@ -415,16 +401,13 @@ class ExportTab(QWidget):
 
     def showEvent(self, ev):  # noqa: N802 - Qt override
         super().showEvent(ev)
-        if self.rb_current.isChecked():          # the current video may have changed
-            self.src_edit.setText(self.ctx.current_video or "")
+        self._fill_current()                      # the open video may have changed
         self._info_timer.start()
 
     # ------------------------------------------------------------------
     # length lines: speed and split
     # ------------------------------------------------------------------
     def _source_path(self) -> str:
-        if self.rb_current.isChecked():
-            return self.ctx.current_video or ""
         return self.src_edit.text().strip()
 
     def _source_length(self, path: str) -> float:
@@ -665,23 +648,58 @@ class ExportTab(QWidget):
     # ------------------------------------------------------------------
     def set_source_file(self, path: str) -> None:
         """Called by LibraryTab 'Export this' to preload a file."""
-        self.rb_file.setChecked(True)
+        self._auto_src = ""
         self.src_edit.setText(path)
 
-    def _current_toggled(self, on: bool) -> None:
-        if on:
-            cur = self.ctx.current_video or ""
+    def _fill_current(self) -> None:
+        """An empty box (or one filled in by itself) gets the video open in
+        the app; a file you picked or typed is left alone."""
+        cur = self.ctx.current_video or ""
+        box = self.src_edit.text().strip()
+        if cur and (not box or box == self._auto_src) and box != cur:
             self.src_edit.setText(cur)
-            self.src_edit.setEnabled(False)
-        else:
-            self.src_edit.setEnabled(True)
+        if cur and self.src_edit.text().strip() == cur:
+            self._auto_src = cur
+
+    @staticmethod
+    def find_srt(video: str) -> str:
+        """The subtitles saved next to a video: 'x.km.srt' for 'x.mp4' or
+        'x.km.mp4' (the dub's own), else 'x.<lang>.srt', else 'x.srt'."""
+        if not video:
+            return ""
+        stem = os.path.splitext(video)[0]
+        folder, base = os.path.split(stem)
+        tries = [stem + ".srt"] if stem.endswith(".km") else []
+        tries.append(stem + ".km.srt")
+        try:
+            names = sorted(os.listdir(folder or "."))
+        except OSError:
+            names = []
+        for n in names:                      # "x.en.srt", "x.zh.srt" …
+            head, ext = os.path.splitext(n)
+            if ext.lower() == ".srt" and head.startswith(base + ".") \
+                    and "." not in head[len(base) + 1:]:
+                tries.append(os.path.join(folder, n))
+        tries.append(stem + ".srt")
+        return next((t for t in tries if os.path.isfile(t)), "")
+
+    def _fill_srt(self, *_a) -> None:
+        """#91: the .srt next to the source fills the subtitle box by itself,
+        unless you picked another one."""
+        box = self.srt_edit.text().strip()
+        if box and box != self._auto_srt:
+            return
+        found = self.find_srt(self._source_path())
+        self._auto_srt = found
+        if found != box:
+            self.srt_edit.setText(found)
 
     def _pick_source(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self, tr("export.pick_video", "Pick video"), "",
             "Video (*.mp4 *.mkv *.mov *.avi *.webm *.ts *.flv);;All files (*.*)")
         if path:
-            self.rb_file.setChecked(True)
+            self._auto_src = ""
             self.src_edit.setText(path)
 
     def _pick_from_library(self) -> None:
@@ -717,21 +735,6 @@ class ExportTab(QWidget):
             "Subtitles (*.srt *.ass);;All files (*.*)")
         if path:
             self.srt_edit.setText(path)
-
-    def _dub_toggled(self, on: bool) -> None:
-        self.dub_edit.setEnabled(on)
-        self.btn_dub.setEnabled(on)
-        if on and not self.dub_edit.text().strip():
-            auto = getattr(self.ctx, "dubbed_audio", None) or self.ctx.config.get("session.dubbed_audio")
-            if auto and os.path.isfile(str(auto)):
-                self.dub_edit.setText(str(auto))
-
-    def _pick_dub(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self, tr("export.dub.pick", "Pick audio"), "",
-            "Audio (*.wav *.mp3 *.m4a *.flac *.aac);;All files (*.*)")
-        if path:
-            self.dub_edit.setText(path)
 
     # ------------------------------------------------------------------
     # encoders / presets
@@ -842,7 +845,7 @@ class ExportTab(QWidget):
             self.preset_combo.addItem(getattr(p, "name", "?"))
         self.preset_combo.blockSignals(False)
 
-    def _load_selected_preset(self) -> None:
+    def _load_selected_preset(self, *_a) -> None:
         i = self.preset_combo.currentIndex()
         if 0 <= i < len(self._presets):
             self._apply_preset(self._presets[i])
@@ -907,7 +910,7 @@ class ExportTab(QWidget):
                 pending += 1
         if pending:
             self.queue_status.setText(
-                tr("export.queue.pending", "{n} interrupted/pending job(s) — press Resume")
+                tr("export.queue.pending2", "{n} interrupted/pending job(s) — press Start Queue")
                 .replace("{n}", str(pending)))
 
     def _overlay_config(self):
@@ -1130,11 +1133,7 @@ class ExportTab(QWidget):
                 "export.no_srt", "Burn subtitles is enabled but no valid .srt file was selected."))
             return
 
-        dub = self.dub_edit.text().strip() if self.chk_dub.isChecked() else None
-        if self.chk_dub.isChecked() and (not dub or not os.path.isfile(dub)):
-            QMessageBox.warning(self, tr("export.error", "Export error"), tr(
-                "export.no_dub", "Use dubbed audio is enabled but no valid audio file was selected."))
-            return
+        dub = None        # the video's own sound (a dub's video already has the new voices)
 
         recap = self._recap_step(src, preset, srt_path, dub)
         if recap is False:
@@ -1308,19 +1307,3 @@ class ExportTab(QWidget):
             tr("export.queue.cleared", "{n} finished jobs cleared from the list.")
             .replace("{n}", str(removed)))
 
-    def _resume_interrupted(self) -> None:
-        try:
-            q = self._ensure_queue()
-            q.load()
-        except Exception as exc:
-            QMessageBox.warning(self, tr("export.error", "Export error"), _err_text(exc))
-            return
-        for job in getattr(q, "jobs", []) or []:
-            self._add_job_row(job)
-        self._sync_rows_from_queue()
-        pending = [j for j in getattr(q, "jobs", []) or []
-                   if getattr(j, "status", "") in ("pending", "running")]
-        if not pending:
-            self.queue_status.setText(tr("export.queue.nothing", "Nothing to resume."))
-            return
-        self._start_queue()

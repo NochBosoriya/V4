@@ -6,7 +6,7 @@ order on a short, list-like line ("班长681，沈知夏").
 
     rule(src_lang)        the formula, for the translation prompts
     COMPOUNDS             common drama nouns: Chinese, Khmer noun, its describer
-    hints()               those nouns as a prompt hint (glossary + translation)
+    hints(said)           those of the video as a prompt hint (glossary + translation)
     fix(source, text)     a known compound in the source's order, put right
 
 No Qt imports.
@@ -79,10 +79,12 @@ def rule(src_lang: str = "") -> str:
             "(deputy) follows: នាយករង.")
 
 
-def hints() -> str:
-    """The common drama nouns, for the glossary and the translation."""
+def hints(said: str) -> str:
+    """The common drama nouns that the video says (`said`: all its lines),
+    for the glossary and the translation; "" when it says none."""
+    rows = [f"{zh} → {head}{desc}" for zh, head, desc in COMPOUNDS if zh in said]
     return ("Chinese school and work nouns in Khmer (the noun first): "
-            + "; ".join(f"{zh} → {head}{desc}" for zh, head, desc in COMPOUNDS) + ".")
+            + "; ".join(rows) + ".") if rows else ""
 
 
 def fix(source: str, text: str) -> tuple[str, int]:

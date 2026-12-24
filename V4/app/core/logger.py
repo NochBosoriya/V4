@@ -12,6 +12,7 @@ from app.core.paths import app_data_dir
 _LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 _lock = threading.Lock()
 _configured = False
+LOG_FILE = None   # the log file in use (None: none could be opened)
 
 
 class LogBus:
@@ -83,17 +84,33 @@ def _configure_root() -> None:
         root.setLevel(logging.DEBUG)
         root.propagate = False
 
-        log_dir = _self_test_log_dir() or app_data_dir() / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
+        # the data folder may refuse writing (22 Dec: a user's PC said "Access
+        # is denied" at start): then the log goes to TEMP, so there still is one
+        import tempfile
+        from pathlib import Path
+        dirs = []
         try:
-            fh = logging.handlers.RotatingFileHandler(
-                log_dir / "app.log", maxBytes=5 * 1024 * 1024,
-                backupCount=5, encoding="utf-8")
+            dirs.append(_self_test_log_dir() or app_data_dir() / "logs")
+        except Exception:
+            pass
+        try:
+            dirs.append(Path(tempfile.gettempdir()) / "RecapStudio-logs")
+        except Exception:       # no usable TEMP either: no log, but the app starts
+            pass
+        for log_dir in dirs:
+            try:
+                log_dir.mkdir(parents=True, exist_ok=True)
+                fh = logging.handlers.RotatingFileHandler(
+                    log_dir / "app.log", maxBytes=5 * 1024 * 1024,
+                    backupCount=5, encoding="utf-8")
+            except Exception:
+                continue
             fh.setFormatter(logging.Formatter(_LOG_FORMAT))
             fh.setLevel(logging.DEBUG)
             root.addHandler(fh)
-        except Exception:
-            pass
+            global LOG_FILE
+            LOG_FILE = log_dir / "app.log"
+            break
 
         bh = _BusHandler()
         bh.setFormatter(logging.Formatter("[%(levelname)s] %(name)s: %(message)s"))

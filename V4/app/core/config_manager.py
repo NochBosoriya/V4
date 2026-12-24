@@ -39,6 +39,10 @@ DEFAULT_BASE_URLS = {
 # ConfigManager.set_secret() (exported only when keys are included).
 SECRET_SETTINGS = ("elevenlabs.api_key", "deepgram.api_key")
 
+# Settings that name a folder of this PC: an import takes them only when the
+# folder exists here (import_settings, #115).
+_FOLDER_SETTINGS = ("downloads.dir", "dub.out_dir", "export.out_dir")
+
 DEFAULT_MODELS = {
     "deepseek": "deepseek-chat",
     # an alias Google keeps pointing at a current Flash model (2.0-flash was retired)
@@ -568,6 +572,15 @@ class ConfigManager:
 
     def set_route(self, feature: str, route: Route) -> None:
         with self._lock:
+            old = self._conn.execute(
+                "SELECT provider, model, fallback_provider, fallback_model FROM routes "
+                "WHERE feature=?", (feature,)).fetchone()
+            new = (route.provider, route.model, route.fallback_provider, route.fallback_model)
+            if old is not None and tuple(old) != new:
+                # (a choice that changed is worth a line: on 24 Dec nobody
+                # could say when the review model had been switched)
+                log.info("AI for %s: %s/%s -> %s/%s (fallback %s/%s)", feature,
+                         old["provider"], old["model"], *new)
             self._conn.execute(
                 "INSERT INTO routes(feature, provider, model, fallback_provider, "
                 "fallback_model) VALUES(?,?,?,?,?) "
@@ -712,8 +725,11 @@ class ConfigManager:
                 f"បរាជ័យក្នុងការសរសេរឯកសារនាំចេញការកំណត់៖ {exc}") from exc
         log.info("Settings exported to %s (include_keys=%s)", path, include_keys)
 
-    def import_settings(self, path: str) -> None:
-        """Import a JSON export. Keys (if present) are re-encrypted locally."""
+    def import_settings(self, path: str) -> list[str]:
+        """Import a JSON export. Keys (if present) are re-encrypted locally.
+        A folder (or cookies file) of the other PC that does not exist on
+        this one is left out, and this PC's own choice stays (#115: a
+        friend's app got "D:\\Video\\…"). Returns the ones left out."""
         p = Path(path)
         if not p.exists():
             raise AppError(
@@ -730,10 +746,16 @@ class ConfigManager:
                 "Invalid settings file: expected a JSON object.",
                 "ឯកសារការកំណត់មិនត្រឹមត្រូវ៖ ត្រូវការទិន្នន័យ JSON ជាប្រភេទ object។")
 
+        left_out: list[str] = []
         settings = payload.get("settings")
         if isinstance(settings, dict):
             for k, v in settings.items():
-                if str(k) in SECRET_SETTINGS:
+                place = _missing_place(str(k), v)
+                if place:
+                    log.info("setting %s left out: %s is not on this PC", k, place)
+                    if place not in left_out:
+                        left_out.append(place)
+                elif str(k) in SECRET_SETTINGS:
                     self.set_secret(str(k), str(v or ""))   # re-encrypt locally
                 else:
                     self.set(str(k), v)
@@ -759,6 +781,7 @@ class ConfigManager:
                     self.add_keys(str(provider),
                                   [str(k) for k in key_list if k])
         log.info("Settings imported from %s", path)
+        return left_out
 
     # -- key pool -------------------------------------------------------------
 
@@ -773,6 +796,17 @@ class ConfigManager:
                 self._conn.close()
             except Exception:
                 pass
+
+
+def _missing_place(key: str, value) -> str:
+    """The folder or file an imported setting names when it is not on this
+    PC ("" = it is there, or the setting names no place)."""
+    value = value if isinstance(value, str) else ""
+    if key in _FOLDER_SETTINGS:
+        return value if value.strip() and not os.path.isdir(value) else ""
+    if key == "downloads.cookies" and value.startswith("file:"):
+        return "" if os.path.isfile(value[5:]) else value[5:]
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -1120,13 +1154,35 @@ if __name__ == "__main__":
 
     tmp2 = tmp.parent / "test_config2.db"
     cfg2 = ConfigManager(tmp2)
-    cfg2.import_settings(str(exp))
+    check("import: nothing left out when no folder is named",
+          cfg2.import_settings(str(exp)) == [])
     check("import settings", cfg2.get("ui.language") == "km")
     check("import keys re-encrypted",
           {k.key for k in cfg2.get_keys("deepseek")}
           == {k.key for k in cfg.get_keys("deepseek")})
     r3 = cfg2.get_route("recap")
     check("import routes", r3.provider == "openai" and r3.model == "gpt-4o-mini")
+    # folders of the other PC that are not here are left out and named (#115)
+    here = tmp.parent / "here"
+    here.mkdir(exist_ok=True)
+    gone = str(tmp.parent / "not here" / "Video")
+    other = json.loads(exp.read_text(encoding="utf-8"))
+    other["settings"].update({"downloads.dir": gone, "dub.out_dir": str(here),
+                              "export.out_dir": gone, "downloads.quality": "720",
+                              "downloads.cookies": f"file:{gone}/cookies.txt"})
+    exp.write_text(json.dumps(other), encoding="utf-8")
+    cfg2.set("downloads.dir", str(here))
+    left = cfg2.import_settings(str(exp))
+    check("import: a folder that is not on this PC is left out and named once",
+          left == [gone, f"{gone}/cookies.txt"] and cfg2.get("export.out_dir") in (None, "")
+          and cfg2.get("downloads.cookies") in (None, ""))
+    check("import: this PC's own folder stays, one that exists is taken",
+          cfg2.get("downloads.dir") == str(here) and cfg2.get("dub.out_dir") == str(here)
+          and cfg2.get("downloads.quality") == "720" and not os.path.exists(gone))
+    cfg2.set("downloads.cookies", "browser:firefox")
+    check("import: cookies read from a browser are no file of the other PC",
+          _missing_place("downloads.cookies", "browser:firefox") == ""
+          and _missing_place("downloads.dir", "") == "")
     # verify stored value on disk is not plaintext
     row = cfg2._conn.execute("SELECT key_enc FROM api_keys LIMIT 1").fetchone()
     check("keys encrypted at rest", not row["key_enc"].startswith("sk-")

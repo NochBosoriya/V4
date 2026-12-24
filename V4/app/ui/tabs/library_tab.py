@@ -2,12 +2,19 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
     QHBoxLayout,
+    QLineEdit,
     QHeaderView,
     QLabel,
     QListWidget,
@@ -23,7 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.core.i18n import tr
+from app.core.i18n import get_language, tr
 from app.core.logger import get_logger
 
 if TYPE_CHECKING:
@@ -41,6 +48,95 @@ log = get_logger("ui.library_tab")
     COL_RENDERED,
     COL_ACTIONS,
 ) = range(8)
+
+VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".webm", ".avi", ".ts", ".flv", ".m4v")
+VIDEO_FILTER = "Video (*.mp4 *.mkv *.mov *.webm *.avi *.ts *.flv *.m4v);;All files (*)"
+
+
+def _natural_key(path: str):
+    """'EP2' before 'EP10'."""
+    name = os.path.basename(path).lower()
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", name)]
+
+
+def _add_videos_fn(library, series_id: int, files: list[str], progress=None, cancel=None):
+    """Worker: read each video's length and size, then add it to the series.
+    A video that cannot be read is still added (its length shows as 0:00)."""
+    from app.engines import media_exporter
+    added = 0
+    for i, path in enumerate(files):
+        if cancel is not None and cancel.is_set():
+            break
+        if progress:
+            progress(i / max(1, len(files)), os.path.basename(path))
+        try:
+            info = media_exporter.probe(path)
+        except Exception as exc:
+            log.warning("probe %s failed: %s", path, exc)
+            info = None
+        library.add_episode(
+            int(series_id), os.path.splitext(os.path.basename(path))[0], path,
+            duration=float(getattr(info, "duration", 0.0) or 0.0),
+            width=int(getattr(info, "width", 0) or 0),
+            height=int(getattr(info, "height", 0) or 0))
+        added += 1
+    return added
+
+
+class _AddVideosDialog(QDialog):
+    """Which series the picked videos go into: one there is, or a new one
+    (named after their folder unless you type another name)."""
+
+    def __init__(self, parent, series: list[dict], current_id, files: list[str]):
+        super().__init__(parent)
+        self.setWindowTitle(tr("lib.add.title", "Add videos to Drama MG"))
+        self.setMinimumWidth(460)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(tr("lib.add.count", "{n} videos, in this order:")
+                             .replace("{n}", str(len(files))), self))
+        names = QListWidget(self)
+        names.addItems([os.path.basename(f) for f in files])
+        names.setMaximumHeight(150)
+        lay.addWidget(names)
+        form = QFormLayout()
+        self.series_combo = QComboBox(self)
+        for s in series:
+            self.series_combo.addItem(str(s.get("name", "?")), s.get("id"))
+        self.series_combo.addItem(tr("lib.add.new", "New series…"), None)
+        i = self.series_combo.findData(current_id) if current_id is not None else -1
+        self.series_combo.setCurrentIndex(i if i >= 0 else self.series_combo.count() - 1)
+        form.addRow(tr("lib.add.series", "Series:"), self.series_combo)
+        self.name_edit = QLineEdit(self)
+        self.name_edit.setPlaceholderText(tr("lib.add.name.ph", "New series name"))
+        self.name_edit.setText(os.path.basename(os.path.dirname(files[0])) if files else "")
+        self.name_lbl = QLabel(tr("lib.add.name", "Name:"), self)
+        form.addRow(self.name_lbl, self.name_edit)
+        lay.addLayout(form)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
+        bb.button(QDialogButtonBox.Ok).setText(tr("lib.add.ok", "Add"))
+        bb.accepted.connect(self._accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.series_combo.currentIndexChanged.connect(self._kind_changed)
+        self._kind_changed()
+
+    def _kind_changed(self, *_a) -> None:
+        new = self.series_combo.currentData() is None
+        self.name_lbl.setVisible(new)
+        self.name_edit.setVisible(new)
+
+    def _accept(self) -> None:
+        if self.series_combo.currentData() is None and not self.name_edit.text().strip():
+            QMessageBox.information(self, self.windowTitle(), tr(
+                "lib.add.need_name", "Type a name for the new series."))
+            return
+        self.accept()
+
+    def choice(self) -> tuple[int | None, str]:
+        """(series id, "") for a series there is; (None, name) for a new one."""
+        sid = self.series_combo.currentData()
+        return (sid, "") if sid is not None else (None, self.name_edit.text().strip())
+
 
 _FLAG_COLS = {
     COL_TRANSCRIBED: "transcribed",
@@ -87,7 +183,6 @@ class _EpisodeActions(QWidget):
             return b
 
         mk("▶", tr("lib.act.preview", "Open in preview"), self._preview)
-        mk("✂", tr("lib.act.recap", "Recap this"), self._recap)
         mk("🎙", tr("lib.act.dub", "Full dub this"), self._dub)
         mk("⇪", tr("lib.act.export", "Export this"), self._export)
         mk("✕", tr("lib.act.delete", "Delete"), self._delete)
@@ -95,9 +190,6 @@ class _EpisodeActions(QWidget):
 
     def _preview(self) -> None:
         self._tab.open_episode_preview(self._ep)
-
-    def _recap(self) -> None:
-        self._tab.recap_episode(self._ep)
 
     def _export(self) -> None:
         self._tab.export_episode(self._ep)
@@ -124,6 +216,14 @@ class LibraryTab(QWidget):
         top = QHBoxLayout()
         top.addWidget(QLabel(tr("lib.title", "Drama Library")))
         top.addStretch(1)
+        # the Import tab's "Add to Library", for many videos at once (#95);
+        # videos dropped on this tab are added the same way
+        self.add_btn = QPushButton(tr("lib.add_videos", "Add videos…"), self)
+        self.add_btn.setToolTip(tr("lib.add_videos.tip",
+                                   "Add videos from this PC to a series (or a new one). "
+                                   "You can also drop videos on this tab."))
+        self.add_btn.clicked.connect(lambda: self.add_videos())
+        top.addWidget(self.add_btn)
         btn_sel = QPushButton(tr("lib.process_sel", "Process selected…"), self)
         btn_sel.setToolTip(tr("lib.process_sel.tip",
                               "Dub or recap the selected episodes into finished videos."))
@@ -136,9 +236,6 @@ class LibraryTab(QWidget):
                               "finished video (+ 9:16 version and thumbnail)."))
         btn_all.clicked.connect(lambda: self.process_episodes(selected_only=False))
         top.addWidget(btn_all)
-        btn_refresh = QPushButton(tr("lib.refresh", "Refresh"), self)
-        btn_refresh.clicked.connect(self.refresh)
-        top.addWidget(btn_refresh)
         root.addLayout(top)
 
         split = QSplitter(Qt.Horizontal, self)
@@ -178,16 +275,93 @@ class LibraryTab(QWidget):
         split.setStretchFactor(0, 1)
         split.setStretchFactor(1, 3)
 
-        # auto refresh: downloads callback bridge + fallback timer
+        # refreshes by itself (no Refresh button since 19 Dec): each time the
+        # tab is shown, and when a download finishes while it is shown (the
+        # DL tab tells it: DlTab._on_item_changed -> notify_download_done)
         self._bridge = _RefreshBridge(self)
         self._bridge.changed.connect(self._on_download_change)
-        self._timer = QTimer(self)
-        self._timer.setInterval(5000)
-        self._timer.timeout.connect(self._timer_tick)
-        self._timer.start()
-        self._dirty = False
+        self.setAcceptDrops(True)
+        self._adding = None                  # the worker adding videos
 
         self.refresh()
+
+    # ------------------------------------------------------------------
+    # add videos (#95)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _video_files(paths) -> list[str]:
+        out = [str(p) for p in paths if str(p).lower().endswith(VIDEO_EXTS)
+               and os.path.isfile(str(p))]
+        return sorted(dict.fromkeys(out), key=_natural_key)
+
+    def dragEnterEvent(self, ev) -> None:  # noqa: N802 - Qt override
+        md = ev.mimeData()
+        if md.hasUrls() and self._video_files(u.toLocalFile() for u in md.urls()):
+            ev.acceptProposedAction()
+
+    def dragMoveEvent(self, ev) -> None:  # noqa: N802 - Qt override
+        if ev.mimeData().hasUrls():
+            ev.acceptProposedAction()
+
+    def dropEvent(self, ev) -> None:  # noqa: N802 - Qt override
+        files = self._video_files(u.toLocalFile() for u in ev.mimeData().urls()
+                                  if u.isLocalFile())
+        ev.acceptProposedAction()
+        if files:
+            self.add_videos(files)
+
+    def add_videos(self, files: list[str] | None = None) -> None:
+        """Pick videos (or take dropped ones), choose their series, add them."""
+        if self._adding is not None:
+            QMessageBox.information(self, tr("lib.add.title", "Add videos to Drama MG"),
+                                    tr("lib.add.busy", "Still adding the last videos — "
+                                                       "a moment, please."))
+            return
+        if files is None:
+            files, _ = QFileDialog.getOpenFileNames(
+                self, tr("lib.add.pick", "Choose videos"), "", VIDEO_FILTER)
+        files = self._video_files(files or [])
+        if not files:
+            return
+        try:
+            series = self.ctx.library.get_series()
+        except Exception as exc:
+            log.warning("get_series failed: %s", exc)
+            series = []
+        dlg = _AddVideosDialog(self, series, self._current_series_id, files)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        sid, new_name = dlg.choice()
+        try:
+            if sid is None:
+                sid = self.ctx.library.add_series(new_name)
+        except Exception as exc:
+            QMessageBox.warning(self, tr("err.title", "Error"), str(exc))
+            return
+        from app.ui.workers import FnWorker
+        w = FnWorker(_add_videos_fn, self.ctx.library, int(sid), files)
+        self._adding = w
+        self.add_btn.setEnabled(False)
+        self.add_btn.setText(tr("lib.add.adding", "Adding…"))
+
+        def finished(n=None, err: str = "") -> None:
+            self._adding = None
+            self.add_btn.setEnabled(True)
+            self.add_btn.setText(tr("lib.add_videos", "Add videos…"))
+            self._current_series_id = int(sid)
+            self.refresh()
+            if err:
+                QMessageBox.warning(self, tr("err.title", "Error"), err)
+
+        w.finished_ok.connect(lambda n: finished(n))
+        w.failed.connect(lambda en, km: finished(
+            err=km if (get_language() == "km" and km) else en))
+        w.cancelled.connect(lambda: finished())
+        pool = getattr(self.ctx, "pool", None)
+        if pool is not None:
+            pool.start(w)
+        else:
+            w.start()
 
     # ------------------------------------------------------------------
     # refresh logic
@@ -197,15 +371,12 @@ class LibraryTab(QWidget):
         self._bridge.changed.emit(item)
 
     def _on_download_change(self, item) -> None:
-        if getattr(item, "status", "") == "done":
+        if getattr(item, "status", "") == "done" and self.isVisible():
             self.refresh()
-        else:
-            self._dirty = True
 
-    def _timer_tick(self) -> None:
-        if self._dirty and self.isVisible():
-            self._dirty = False
-            self.refresh()
+    def showEvent(self, ev):  # noqa: N802 (Qt override)
+        super().showEvent(ev)
+        self.refresh()          # episodes added elsewhere (DL, a series run) since
 
     def refresh(self) -> None:
         try:
@@ -304,12 +475,6 @@ class LibraryTab(QWidget):
             self.ctx.open_in_preview(path)
         except Exception as exc:
             log.warning("open_in_preview failed: %s", exc)
-
-    def recap_episode(self, ep: dict) -> None:
-        path = ep.get("filepath", "")
-        if path:
-            self.ctx.current_video = path
-        self._switch_tab("recap")
 
     def export_episode(self, ep: dict) -> None:
         path = ep.get("filepath", "")

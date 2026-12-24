@@ -7,7 +7,7 @@ import shutil
 import threading
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -115,6 +115,9 @@ class _DownloadRow(QWidget):
         super().__init__()
         self._tab = tab
         self._id = model_id
+        self._label = label
+        self._size_mb = size_mb
+        self._installed = False
         self._worker = None
         lay = QHBoxLayout(self)
         lay.setContentsMargins(4, 2, 4, 2)
@@ -139,6 +142,7 @@ class _DownloadRow(QWidget):
         self.set_installed(installed)
 
     def set_installed(self, installed: bool) -> None:
+        self._installed = bool(installed)
         if installed:
             self.state_lbl.setText(tr("settings.model.installed", "Installed"))
             self.state_lbl.setStyleSheet("color: #3fb950;")
@@ -150,6 +154,8 @@ class _DownloadRow(QWidget):
 
     def _download(self) -> None:
         if self._worker is not None and getattr(self._worker, "isRunning", lambda: False)():
+            return
+        if self._installed and not self._ask_again():
             return
 
         model_id = self._id
@@ -170,6 +176,20 @@ class _DownloadRow(QWidget):
         self.btn.setEnabled(False)
         self.btn_cancel.setVisible(True)
         self._tab._start_worker(worker)
+
+    def _ask_again(self) -> bool:
+        """The model is here already: one wrong click must not fetch up to
+        several GB again (#102)."""
+        size = self._size_mb or 0.0
+        size_txt = (f"{size / 1024:.1f} GB" if size >= 1024 else f"{size:.0f} MB" if size
+                    else tr("settings.model.size_unknown", "size not known"))
+        return QMessageBox.question(
+            self, tr("settings.model.redownload", "Re-download"),
+            tr("settings.model.redownload_ask",
+               "{name} is already installed. Download it again ({size})?\n\n"
+               "That is only needed when it does not work or its files are damaged.")
+            .replace("{name}", self._label).replace("{size}", size_txt),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
 
     def _cancel(self) -> None:
         if self._worker is not None:
@@ -194,10 +214,21 @@ class _DownloadRow(QWidget):
         self.bar.setVisible(False)
         self.btn.setEnabled(True)
         self.btn_cancel.setVisible(False)
+        self._installed = False              # trying again needs no question
         self.state_lbl.setText(tr("settings.model.failed", "Failed"))
         self.state_lbl.setStyleSheet("color: #f85149;")
         QMessageBox.warning(self, tr("settings.model.download", "Download"),
                             km if (get_language() == "km" and km) else en)
+
+
+class _KeysEdit(QPlainTextEdit):
+    """The keys box; it says when you leave it, so the keys save by
+    themselves (#92: no "Save keys" button)."""
+    left = Signal()
+
+    def focusOutEvent(self, ev) -> None:  # noqa: N802 - Qt override
+        super().focusOutEvent(ev)
+        self.left.emit()
 
 
 class _ProviderCard(QGroupBox):
@@ -209,14 +240,27 @@ class _ProviderCard(QGroupBox):
         self.provider = provider
         cfg = tab.ctx.config
         lay = QVBoxLayout(self)
+        self._outer = lay
+        self._margins = lay.contentsMargins()
 
         top = QHBoxLayout()
+        # a provider with no keys folds into this one line (#92)
+        self.fold_btn = QToolButton(self)
+        self.fold_btn.setAutoRaise(True)
+        self.fold_btn.setCheckable(True)
+        self.fold_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.fold_btn.setToolTip(tr("settings.keys.fold_tip", "Show or hide this provider"))
+        self.fold_btn.toggled.connect(self._set_open)
+        top.addWidget(self.fold_btn)
+        top.addStretch(0)                   # takes the line only while folded
+        self._top = top
         self.chk_enabled = QCheckBox(tr("settings.provider.enabled", "Enabled"), self)
         self.chk_enabled.setChecked(bool(cfg.get(f"provider.{provider}.enabled", True)))
         self.chk_enabled.toggled.connect(
             lambda on: cfg.set(f"provider.{provider}.enabled", bool(on)))
         top.addWidget(self.chk_enabled)
-        top.addWidget(QLabel(tr("settings.provider.base_url", "Base URL")))
+        self.base_lbl = QLabel(tr("settings.provider.base_url", "Base URL"))
+        top.addWidget(self.base_lbl)
         self.base_url = QLineEdit(self)
         self.base_url.setText(str(cfg.get(f"provider.{provider}.base_url",
                                           _DEFAULT_BASE_URLS.get(provider, "")) or ""))
@@ -225,6 +269,11 @@ class _ProviderCard(QGroupBox):
             lambda: cfg.set(f"provider.{provider}.base_url", self.base_url.text().strip()))
         top.addWidget(self.base_url, 1)
         lay.addLayout(top)
+        self.body = QWidget(self)
+        body = QVBoxLayout(self.body)
+        body.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.body)
+        lay = body                          # the rest folds away
 
         if provider == "custom":
             hint_row = QHBoxLayout()
@@ -237,15 +286,24 @@ class _ProviderCard(QGroupBox):
             hint_row.addWidget(self.model_hint, 1)
             lay.addLayout(hint_row)
 
-        self.keys_edit = QPlainTextEdit(self)
-        self.keys_edit.setPlaceholderText(tr("settings.keys.ph", "One API key per line"))
+        self.keys_edit = _KeysEdit(self)
+        self.keys_edit.setPlaceholderText(tr(
+            "settings.keys.ph2", "One API key per line — saved when you leave the box"))
         self.keys_edit.setMaximumHeight(84)
+        self.keys_edit.left.connect(self.save_if_changed)
+        # saved a moment after you stop typing too (closing the window right
+        # after a paste keeps the key)
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(1500)
+        # (adds only: a box emptied for a moment while you paste over it
+        # never removes your keys — that waits until you leave the box)
+        self._save_timer.timeout.connect(
+            lambda: self.save_if_changed(keep_text=True, add_only=True))
+        self.keys_edit.textChanged.connect(self._save_timer.start)
         lay.addWidget(self.keys_edit)
 
         btns = QHBoxLayout()
-        b_save = QPushButton(tr("settings.save_keys", "Save keys"), self)
-        b_save.clicked.connect(self.save_keys)
-        btns.addWidget(b_save)
         b_import = QPushButton(tr("settings.import_keys", "Import Keys (.txt)"), self)
         b_import.clicked.connect(self.import_keys)
         btns.addWidget(b_import)
@@ -281,6 +339,20 @@ class _ProviderCard(QGroupBox):
         lay.addWidget(self.keys_table)
 
         self.reload_keys()
+        self.fold_btn.setChecked(bool(self._saved_lines))
+        self._set_open(self.fold_btn.isChecked())
+
+    def _set_open(self, on: bool) -> None:
+        self.fold_btn.setArrowType(Qt.DownArrow if on else Qt.RightArrow)
+        self.fold_btn.setText("" if on else tr("settings.keys.none",
+                                               "No keys yet — click to add some"))
+        self.body.setVisible(on)
+        for w in (self.chk_enabled, self.base_lbl, self.base_url):
+            w.setVisible(on)
+        self._top.setStretch(1, 0 if on else 1)
+        m = self._margins
+        self._outer.setContentsMargins(m.left(), m.top() if on else 0, m.right(),
+                                       m.bottom() if on else 0)
 
     # -- keys ------------------------------------------------------------
     def _current_keys(self) -> list:
@@ -290,9 +362,13 @@ class _ProviderCard(QGroupBox):
             log.warning("get_keys(%s) failed: %s", self.provider, exc)
             return []
 
-    def reload_keys(self) -> None:
+    def reload_keys(self, keep_text: bool = False) -> None:
         infos = self._current_keys()
-        self.keys_edit.setPlainText("\n".join(k.key for k in infos))
+        self._saved_lines = [k.key for k in infos]
+        if not keep_text:
+            self.keys_edit.blockSignals(True)
+            self.keys_edit.setPlainText("\n".join(self._saved_lines))
+            self.keys_edit.blockSignals(False)
         self.keys_table.setRowCount(0)
         exhausted = ""              # "credit" (no money left) / "quota" (resets) / ""
         for info in infos:
@@ -300,6 +376,13 @@ class _ProviderCard(QGroupBox):
             self.keys_table.insertRow(row)
             self.keys_table.setItem(row, 0, QTableWidgetItem(_mask_key(info.key)))
             status = getattr(info, "status", "unknown") or "unknown"
+            err_l = (getattr(info, "last_error", "") or "").lower()
+            if (status == "exhausted" and "http 429" in err_l
+                    and ("per minute" in err_l or "perminute" in err_l)
+                    and "per day" not in err_l and "perday" not in err_l):
+                # #108: an older check saved a per-minute refusal as "out of
+                # quota"; it passed within a minute and the key works
+                status = "cooldown"
             shown = status
             if status == "exhausted":
                 if key_out_of_credit(info):
@@ -316,24 +399,40 @@ class _ProviderCard(QGroupBox):
         self._tab.update_quota_banner(self.provider, exhausted)
         self._tab.refresh_default_provider_combo()
 
-    def save_keys(self) -> None:
+    def _box_lines(self) -> list[str]:
         lines: list[str] = []
         for ln in self.keys_edit.toPlainText().splitlines():
             ln = ln.strip()
             if ln and ln not in lines:
                 lines.append(ln)
+        return lines
+
+    def save_if_changed(self, keep_text: bool = False, add_only: bool = False) -> None:
+        """Save the box when its keys differ from the saved ones (leaving the
+        box, a pause in typing, leaving the tab, closing the app). add_only
+        (the pause in typing): new keys are saved, none is removed."""
+        if not add_only:
+            self._save_timer.stop()
+        box = set(self._box_lines())
+        saved = set(getattr(self, "_saved_lines", []))
+        if (box - saved) if add_only else (box != saved):
+            self.save_keys(keep_text=keep_text, add_only=add_only)
+
+    def save_keys(self, keep_text: bool = False, add_only: bool = False) -> None:
+        lines = self._box_lines()
         cfg = self._tab.ctx.config
         try:
             existing = {k.key for k in self._current_keys()}
             wanted = set(lines)
-            for key in existing - wanted:
+            for key in (set() if add_only else existing - wanted):
                 cfg.remove_key(self.provider, key)
             if lines:
                 cfg.add_keys(self.provider, lines)
         except Exception as exc:
-            QMessageBox.warning(self, tr("settings.save_keys", "Save keys"), _err_text(exc))
+            QMessageBox.warning(self, tr("settings.keys.save_failed", "Keys not saved"),
+                                _err_text(exc))
             return
-        self.reload_keys()
+        self.reload_keys(keep_text=keep_text)
 
     def import_keys(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -353,6 +452,7 @@ class _ProviderCard(QGroupBox):
         self.reload_keys()
 
     def check_keys(self) -> None:
+        self.save_if_changed()                 # check what is in the box
         provider = self.provider
         ai = self._tab.ctx.ai
 
@@ -384,6 +484,7 @@ class _ProviderCard(QGroupBox):
         self._tab._start_worker(worker)
 
     def fetch_models(self) -> None:
+        self.save_if_changed()
         provider = self.provider
         ai = self._tab.ctx.ai
 
@@ -1014,22 +1115,24 @@ class SettingsTab(QWidget):
         self.deepgram_edit = QLineEdit(box)
         self.deepgram_edit.setEchoMode(QLineEdit.Password)
         self.deepgram_edit.setText(cfg.get_secret("deepgram.api_key"))
+        self.deepgram_edit.setPlaceholderText(tr("settings.key.autosave",
+                                                 "Saved when you leave the box"))
+        self.deepgram_edit.editingFinished.connect(
+            lambda: self._save_secret("deepgram.api_key", self.deepgram_edit))
         grid.addWidget(self.deepgram_edit, 1, 1)
-        b = QPushButton(tr("settings.tts.save", "Save"), box)
-        b.clicked.connect(lambda: self._save_secret("deepgram.api_key", self.deepgram_edit))
-        grid.addWidget(b, 1, 2)
         self.b_check_dg = QPushButton(tr("settings.check", "Check"), box)
         self.b_check_dg.clicked.connect(self._check_deepgram)
-        grid.addWidget(self.b_check_dg, 1, 3)
+        grid.addWidget(self.b_check_dg, 1, 2)
 
         grid.addWidget(QLabel(tr("settings.tts.eleven", "ElevenLabs API key")), 2, 0)
         self.eleven_edit = QLineEdit(box)
         self.eleven_edit.setEchoMode(QLineEdit.Password)
         self.eleven_edit.setText(cfg.get_secret("elevenlabs.api_key"))
+        self.eleven_edit.setPlaceholderText(tr("settings.key.autosave",
+                                               "Saved when you leave the box"))
+        self.eleven_edit.editingFinished.connect(
+            lambda: self._save_secret("elevenlabs.api_key", self.eleven_edit))
         grid.addWidget(self.eleven_edit, 2, 1)
-        b_save = QPushButton(tr("settings.tts.save", "Save"), box)
-        b_save.clicked.connect(lambda: self._save_secret("elevenlabs.api_key", self.eleven_edit))
-        grid.addWidget(b_save, 2, 2)
         # a key saved by an older version is plain text: store it encrypted now
         if self.eleven_edit.text() and not str(cfg.get("elevenlabs.api_key") or "").startswith(
                 ("dpapi:", "b64:")):
@@ -1045,7 +1148,10 @@ class SettingsTab(QWidget):
         return box
 
     def _save_secret(self, key: str, edit: QLineEdit) -> None:
-        self.ctx.config.set_secret(key, edit.text())
+        text = edit.text().strip()
+        if text == (self.ctx.config.get_secret(key) or "").strip():
+            return                              # unchanged: say nothing
+        self.ctx.config.set_secret(key, text)
         self.speech_status.setStyleSheet("color: #3fb950;")
         self.speech_status.setText(tr("settings.saved_enc", "Saved (encrypted on this PC)."))
 
@@ -1143,7 +1249,12 @@ class SettingsTab(QWidget):
         b_models_dir = QPushButton(tr("settings.open_models", "Open models folder"), box)
         b_models_dir.clicked.connect(self._open_models_dir)
         misc.addWidget(b_models_dir)
-        b_env = QPushButton(tr("settings.check_env", "Check environment"), box)
+        # one check of this PC, in Translate & Dub (#94: it was the same list twice)
+        b_env = QPushButton(tr("settings.check_pc", "Check this PC…"), box)
+        b_env.setToolTip(tr("settings.check_pc.tip",
+                            "Opens Translate & Dub → System Readiness Check: graphics card, "
+                            "CUDA, memory, FFmpeg, models, disk space — with a Fix button "
+                            "on each row that needs one."))
         b_env.clicked.connect(self._check_environment)
         misc.addWidget(b_env)
         misc.addStretch(1)
@@ -1279,54 +1390,36 @@ class SettingsTab(QWidget):
             log.warning("open models dir failed: %s", exc)
 
     def _check_environment(self) -> None:
-        def job(progress=None, cancel: threading.Event | None = None):
-            from app.core.model_manager import startup_report
-            return startup_report()
+        """Translate & Dub with its System Readiness Check open and run again."""
+        main = getattr(self.ctx, "main", None)
+        try:
+            if main is None or not main.select_tab_by_key("dub"):
+                return
+            page = main.tab_widget_by_key("dub")
+            if page is not None:
+                if hasattr(page, "show_section"):
+                    page.show_section("monitor")      # it may be hidden
+                page._set_ready_open(True, user=True)
+                page._run_readiness()
+        except Exception as exc:
+            log.warning("open the readiness check failed: %s", exc)
 
-        from app.ui.workers import FnWorker
-        worker = FnWorker(job)
+    # -- unsaved edits ------------------------------------------------------
+    def flush_edits(self) -> None:
+        """Keys typed but not saved yet (closing the app, leaving the tab)."""
+        for card in getattr(self, "cards", {}).values():
+            try:
+                card.save_if_changed(keep_text=True)
+            except Exception as exc:
+                log.warning("save keys (%s) failed: %s", card.provider, exc)
+        for key, edit in (("deepgram.api_key", getattr(self, "deepgram_edit", None)),
+                          ("elevenlabs.api_key", getattr(self, "eleven_edit", None))):
+            if edit is not None:
+                self._save_secret(key, edit)
 
-        def done(report) -> None:
-            report = report or {}
-            gpu = report.get("gpu") or tr("settings.env.no_gpu", "None detected")
-            vram = report.get("vram_gb")
-            cuda = report.get("cuda")
-            disk = report.get("disk_free_gb")
-            missing = report.get("missing_models") or []
-            ffmpeg_ok = report.get("ffmpeg_ok")
-            acc = report.get("accel") or {}
-            others = [g.get("name", "") for g in report.get("gpus") or []
-                      if g.get("name") != report.get("gpu")]
-            lines = [
-                f"GPU: {gpu}" + (f" ({vram:.1f} GB VRAM)" if isinstance(vram, (int, float)) and vram else ""),
-            ]
-            if others:
-                lines.append(tr("settings.env.other_gpus", "Other GPUs: ") + ", ".join(others))
-            lines.append(f"CUDA: {'yes' if cuda else 'no'}")
-            if acc:
-                lines += [
-                    tr("settings.env.whisper", "Speech recognition: ") + acc.get("whisper", "CPU"),
-                    tr("settings.env.torch", "Voice separation / cloning: ") + acc.get("torch", "CPU"),
-                    tr("settings.env.onnx", "Poster inpainting: ") + acc.get("onnx", "CPU"),
-                    tr("settings.env.encoders", "GPU video encoders: ")
-                    + (", ".join(acc.get("encoders") or []) or tr("settings.env.none", "none")),
-                ]
-            lines += [f"→ {h}" for h in report.get("accel_hints") or []]
-            lines += [
-                f"Disk free: {disk:.1f} GB" if isinstance(disk, (int, float)) else "Disk free: ?",
-                f"FFmpeg: {'OK' if ffmpeg_ok else 'MISSING'}",
-                (tr("settings.env.missing", "Missing models: ") + ", ".join(missing))
-                if missing else tr("settings.env.all_models", "All models installed."),
-            ]
-            QMessageBox.information(self, tr("settings.check_env", "Check environment"),
-                                    "\n".join(lines))
-
-        worker.finished_ok.connect(done)
-        worker.failed.connect(
-            lambda en, km: QMessageBox.warning(
-                self, tr("settings.check_env", "Check environment"),
-                km if (get_language() == "km" and km) else en))
-        self._start_worker(worker)
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt override
+        self.flush_edits()
+        super().hideEvent(event)
 
     def _build_models_card(self, parent: QWidget) -> QWidget:
         box = QGroupBox(tr("settings.models.box", "AI model downloads"), parent)
@@ -1407,16 +1500,18 @@ class SettingsTab(QWidget):
         if not path:
             return
         try:
-            self.ctx.config.import_settings(path)
+            left_out = self.ctx.config.import_settings(path)
         except Exception as exc:
             QMessageBox.warning(self, tr("settings.import", "Import Settings"),
                                 _err_text(exc))
             return
-        en = "Settings imported. Please restart the app to apply them."
-        km = "បាននាំចូលការកំណត់។ សូមចាប់ផ្តើមកម្មវិធីឡើងវិញ ដើម្បីអនុវត្ត។"
-        QMessageBox.information(self, tr("settings.import", "Import Settings"),
-                                km if get_language() == "km" else
-                                tr("settings.import.restart", en))
+        text = tr("settings.import.restart",
+                  "Settings imported. Please restart the app to apply them.")
+        if left_out:
+            text += "\n\n" + tr(
+                "settings.import.left_out", "Not on this PC, so left out (your own folders "
+                "stay):") + "\n" + "\n".join(left_out)
+        QMessageBox.information(self, tr("settings.import", "Import Settings"), text)
         for card in self.cards.values():
             card.reload_keys()
         self._load_routes()

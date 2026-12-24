@@ -77,6 +77,8 @@ class Segment:
     # one hard subtitle's words (subtitle_ocr): one line, one speaker — the
     # dub keeps it whole; not saved
     subtitle: bool = False
+    # text on the screen nobody says (a caption, a sign): no voice; not saved
+    caption: bool = False
     # why a person should check this segment ("" = nothing to check):
     # "recovered" — heard only by the second listen over a gap the first
     # pass left (recover_gaps); "low_confidence" — Whisper itself doubted it
@@ -1338,10 +1340,12 @@ class WhisperEngine:
                         words.append(Word(start=float(w.start),
                                           end=float(w.end),
                                           text=str(w.word)))
+                words = _mend_cut(words)
                 # Whisper's own doubt (its log-prob limit): kept, but marked
                 # for a person to check — never dropped
                 doubt = float(getattr(s, "avg_logprob", 0.0) or 0.0) < _LOW_LOGPROB
-                segments.append(Segment(start=float(s.start), end=float(s.end),
+                segments.append(Segment(start=words[0].start if words else float(s.start),
+                                        end=float(s.end),
                                         text=str(s.text).strip(), words=words,
                                         review="low_confidence" if doubt else ""))
                 if progress and duration > 0:
@@ -1368,6 +1372,29 @@ class WhisperEngine:
             progress(1.0, f"Transcribed {len(segments)} segments")
         return Transcript(segments=segments, language=lang, duration=duration,
                           recovered=len(segments) - first, unheard=unheard)
+
+
+def _mend_cut(words: list[Word]) -> list[Word]:
+    """Words left on the wrong side of a silence go back to their sentence.
+
+    Whisper hears the speech with the silence cut out, and faster-whisper
+    puts the times back afterwards: a word right at the cut can land before
+    the silence while its sentence is after it (小 at 654.1 s, 咪咪吃的呢 at
+    661.4 s; 112 of them in two Chinese dramas, up to 38 s off, and in every
+    one the word belonged to what follows). One to three words before a gap
+    of more than a second inside a segment are moved up to the next word; a
+    sentence of its own ("好。") or a sound like "嗯" stays."""
+    for i in range(1, min(len(words), 4)):
+        if words[i].start - words[i - 1].end <= 1.0:
+            continue
+        head = words[:i]
+        text = "".join(w.text for w in head).strip()
+        if (words[i - 1].end - head[0].start > 1.5 or not text or text[-1] in ".!?。！？…"
+                or all(c in "嗯啊哦唉诶哎喂呃哼" for c in text)):
+            break
+        by = words[i].start - words[i - 1].end
+        return [Word(w.start + by, w.end + by, w.text, w.speaker) for w in head] + words[i:]
+    return words
 
 
 STT_ENGINES = ["whisper", "deepgram"]
@@ -2218,6 +2245,84 @@ def smooth_line(data: np.ndarray, sr: int, rms_db: float = LINE_RMS_DB,
     return np.clip(np.round(x * 32767.0), -32768, 32767).astype(np.int16)
 
 
+def tighten_pauses(data: np.ndarray, sr: int, keep: float = 0.35,
+                   thresh: int = 150) -> np.ndarray:
+    """Shorten the silences inside a spoken line to `keep` seconds (int16 in,
+    int16 out). Edge leaves about 0.95 s after "!", "?" or "." inside a line;
+    in a dub that time was then taken from the words, spoken faster to fit
+    (#111). The words themselves are not touched."""
+    fr = max(1, int(0.01 * sr))
+    n = data.size // fr
+    if n < 3:
+        return data
+    x = data[:n * fr].astype(np.float64).reshape(n, fr)
+    quiet = np.sqrt(np.mean(x ** 2, axis=1)) < thresh
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], quiet.astype(np.int8), [0]])))
+    hold = max(1, int(round(keep / 0.01)))
+    parts: list[np.ndarray] = []
+    at = 0
+    for a, b in zip(edges[::2], edges[1::2]):
+        # only silences between words, not the clip's own edges
+        if a == 0 or b == n or b - a <= hold + 2:
+            continue
+        cut_from = (a + (hold + 1) // 2) * fr       # half kept on each side
+        cut_to = (b - hold // 2) * fr
+        parts.append(data[at:cut_from])
+        at = cut_to
+    if not parts:
+        return data
+    parts.append(data[at:])
+    return np.concatenate(parts)
+
+
+# What an Edge voice needs to be as clear as the user's model (the story
+# channel n-audio, #111, measured 23 Dec): (lift in dB for the consonants, full
+# from 6 kHz; stress ratio). The model's voice is plain Piseth, so Piseth needs
+# nothing (17.1 dB between his loud and soft syllables, the model 17.3-17.6);
+# Sreymom is 1-3 dB duller there and flatter (15.2 dB; 17 with this).
+_VOICE_TOUCH = {"km-KH-SreymomNeural": (3.0, 1.2)}
+
+
+def clear_voice(data: np.ndarray, sr: int, voice: str) -> np.ndarray:
+    """A spoken line of `voice` made as clear as the model voice: a gentle
+    lift of the consonants' range and a little more difference between
+    stressed and unstressed syllables (int16 in, int16 out). Voices not in
+    _VOICE_TOUCH are returned as they are."""
+    lift, ratio = _VOICE_TOUCH.get(voice or "", (0.0, 1.0))
+    if data.size < int(0.1 * sr) or (not lift and ratio == 1.0):
+        return data
+    x = data.astype(np.float32) / 32768.0
+    if lift:
+        # a smooth shelf in the spectrum: nothing below 1.2 kHz, all of it
+        # from 6 kHz up (no phase shift; padded, so the ends do not wrap)
+        pad = int(0.05 * sr)
+        spec = np.fft.rfft(np.pad(x, pad))
+        f = np.fft.rfftfreq(x.size + 2 * pad, 1.0 / sr)
+        ramp = np.clip(np.log2(np.maximum(f, 1.0) / 1200.0) / np.log2(6000.0 / 1200.0), 0.0, 1.0)
+        spec *= 10 ** (lift * (ramp * ramp * (3 - 2 * ramp)) / 20)
+        x = np.fft.irfft(spec, x.size + 2 * pad)[pad:pad + x.size].astype(np.float32)
+    if ratio != 1.0:
+        # the level over 30 ms against the line's own level: louder syllables
+        # a little up, softer ones a little down (at most 3 dB), smoothed
+        win = max(1, int(0.03 * sr))
+        c = np.cumsum(np.concatenate([[0.0], x.astype(np.float64) ** 2]))
+        at = np.arange(x.size)
+        lo = np.maximum(0, at - win // 2)
+        hi = np.minimum(x.size, at + win - win // 2)
+        level = 10 * np.log10((c[hi] - c[lo]) / np.maximum(1, hi - lo) + 1e-10)
+        voiced = level > np.percentile(level, 97) - 32
+        ref = 10 * np.log10(float(np.mean(10 ** (level[voiced] / 10)))) - 3.0
+        gain = np.clip((level - ref) * (ratio - 1.0), -3.0, 3.0)
+        gain[~voiced] = np.minimum(0.0, gain[~voiced])      # never lift the breath noise
+        k = np.hanning(max(3, int(0.02 * sr)))
+        gain = np.convolve(gain, k / k.sum(), "same")
+        x = x * (10 ** (gain / 20)).astype(np.float32)
+    peak = float(np.max(np.abs(x))) if x.size else 0.0
+    if peak > 0.99:
+        x *= 0.99 / peak
+    return np.clip(np.round(x * 32767.0), -32768, 32767).astype(np.int16)
+
+
 def noise_floor_db(data: np.ndarray, sr: int, thresh: int = 300) -> float:
     """Background level (dBFS) of an UNTRIMMED spoken clip, measured in the
     padding the engine leaves before and after the words: about -90 for
@@ -2237,17 +2342,24 @@ def noise_floor_db(data: np.ndarray, sr: int, thresh: int = 300) -> float:
 
 def polish_voice(in_wav: str, out_wav: str, denoise: bool = False,
                  cancel: threading.Event | None = None) -> str:
-    """Broadcast-style clean-up of a finished voice track in one ffmpeg pass:
-    cut rumble below 70 Hz, remove the hiss voice conversion leaves (only
-    when `denoise`: on clean TTS it would just dull the voice), tame harsh
-    "s" sounds and even out the level with a gentle 2:1 compressor.
-    Writes 24 kHz mono 16-bit, same length as the input."""
+    """Clean-up of a finished voice track in one ffmpeg pass: cut rumble below
+    70 Hz and tame harsh "s" sounds; for a voice with hiss (`denoise`: what
+    voice conversion leaves) also remove the hiss and even out the level with
+    a gentle 2:1 compressor. Writes 24 kHz mono 16-bit, same length as the
+    input.
+
+    A clean TTS voice is not compressed (since 23 Dec, #111): it pulled the
+    stressed syllables down to the level of the soft ones (Piseth 16.4 ->
+    13.7 dB, Sreymom 15.2 -> 12.5 dB; the user's model voice has 16.6-17.6),
+    which made the words sound flat and unclear. Every line already has the
+    same level (smooth_line)."""
     chain = ["highpass=f=70:poles=2"]
     if denoise:
         chain.append("afftdn=nr=12:nf=-50:tn=1")
-    chain += ["deesser=i=0.3:m=0.5:f=0.5",
-              "acompressor=threshold=0.1:ratio=2:attack=10:release=150:knee=4",
-              "alimiter=limit=0.89:level=0"]
+    chain.append("deesser=i=0.3:m=0.5:f=0.5")
+    if denoise:
+        chain.append("acompressor=threshold=0.1:ratio=2:attack=10:release=150:knee=4")
+    chain.append("alimiter=limit=0.89:level=0")
     tmp = out_wav + ".polish.wav" if os.path.abspath(in_wav) == os.path.abspath(out_wav) \
         else out_wav
     _run_ffmpeg(["-i", in_wav, "-af", ",".join(chain), "-ac", "1",
@@ -2622,6 +2734,21 @@ if __name__ == "__main__":
     assert abs(lvl - LINE_RMS_DB) < 1.0, lvl
     assert faster_rate("+0%", 1.3) == "+30%" and faster_rate("+50%", 1.1) == "+65%"
     assert faster_rate("+90%", 1.5) == "+100%", "Edge rate capped"
+    # a silence inside a line is shortened, the words and a short breath stay
+    gap = lambda s: np.zeros(int(s * sr_t), dtype=np.int16)   # noqa: E731
+    said = np.concatenate([tone, gap(0.95), tone, gap(0.2), tone])
+    tight = tighten_pauses(said, sr_t, keep=0.3)
+    assert abs((said.size - tight.size) / sr_t - 0.65) < 0.03, (said.size - tight.size) / sr_t
+    assert np.count_nonzero(tight) == np.count_nonzero(said), "no word is cut"
+    assert tighten_pauses(tone, sr_t, 0.1) is tone, "nothing to shorten"
+    # the voice touch: only voices that need it, never longer, shorter or clipped
+    soft = np.concatenate([tone, (tone * 0.2).astype(np.int16)] * 3)
+    assert clear_voice(soft, sr_t, "km-KH-PisethNeural") is soft, "the model voice stays as it is"
+    done = clear_voice(soft, sr_t, "km-KH-SreymomNeural")
+    ratio = lambda a: (np.std(a[:sr_t].astype(float))            # noqa: E731
+                       / np.std(a[sr_t:2 * sr_t].astype(float)))
+    assert done.size == soft.size and done.dtype == np.int16
+    assert 1.05 < ratio(done) / ratio(soft) < 1.6, (ratio(soft), ratio(done))
 
     # srt time edge cases
     assert _fmt_srt_time(0) == "00:00:00,000"
@@ -2690,6 +2817,20 @@ if __name__ == "__main__":
     assert [s.start for s in got] == sorted(s.start for s in got), "time order kept"
     assert [(u[0], u[2]) for u in unheard] == [(10.0, "Whisper stock phrase"),
                                                (20.0, "nothing recognised")], unheard
+
+    # a word faster-whisper left before the silence it had cut out goes back
+    # to its sentence; a word of its own, a sound and a short pause stay
+    def _mended(*ws):
+        return [(w.text, round(w.start, 2), round(w.end, 2))
+                for w in _mend_cut([Word(s, e, t) for t, s, e in ws])]
+
+    assert _mended(("小", 654.1, 654.6), ("咪", 661.4, 661.6), ("吃", 661.6, 662.0)) == [
+        ("小", 660.9, 661.4), ("咪", 661.4, 661.6), ("吃", 661.6, 662.0)]
+    assert _mended(("地", 1715.5, 1715.7), ("里", 1715.7, 1715.9), ("有", 1729.8, 1730.0))[0][1] == 1729.4
+    for kept in ((("好。", 10.0, 10.4), ("走", 14.0, 14.2)), (("嗯", 10.0, 10.4), ("走", 14.0, 14.2)),
+                 (("娘", 10.0, 10.4), ("你", 11.1, 11.3)),
+                 (("你", 1.0, 1.2), ("先", 1.2, 1.4), ("回", 1.4, 1.6), ("去", 1.6, 1.8), ("我", 5.0, 5.2))):
+        assert _mended(*kept) == [(t, s, e) for t, s, e in kept], kept
 
     # Deepgram with no language given (the recap): the language is found
     # on this PC first and handed over; no speech heard -> Whisper (#22)

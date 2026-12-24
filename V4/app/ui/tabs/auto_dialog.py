@@ -54,7 +54,7 @@ class AutoDialog(QDialog):
     """Pick options, then run; shows progress and a per-episode log."""
 
     def __init__(self, ctx: "AppContext", episodes: list[dict], series: str,
-                 parent=None):
+                 parent=None, mode: str = ""):
         super().__init__(parent)
         self.ctx, self.episodes = ctx, list(episodes)
         self.setWindowTitle(tr("auto.title", "Process episodes"))
@@ -63,6 +63,7 @@ class AutoDialog(QDialog):
             k: v for k, v in dict(ctx.config.get(OPTIONS_KEY) or {}).items()
             if k in autop.AutoOptions.__dataclass_fields__})
         saved.series = series or saved.series
+        saved.mode = mode or saved.mode
         self._worker: FnWorker | None = None
 
         lay = QVBoxLayout(self)
@@ -105,6 +106,15 @@ class AutoDialog(QDialog):
         self.thumb = QCheckBox(tr("auto.thumb", "Make a thumbnail with an AI title"))
         self.thumb.setChecked(saved.thumbnail)
         f.addRow("", self.thumb)
+        self.check_box = QCheckBox(tr("auto.stop_check", "Translate every episode, then stop "
+                                                         "for my check"))
+        self.check_box.setToolTip(tr(
+            "auto.stop_check.tip", "Full dub: each episode is translated and waits. Open it in "
+            "Translate & Dub (its 🎙 button in Drama MG) to check the lines, names and "
+            "glossary — your edits are saved by themselves. Then press Continue here to voice "
+            "them all; lines with a term you changed are translated again first."))
+        self.check_box.setChecked(saved.stop_to_check)
+        f.addRow("", self.check_box)
         self.overwrite = QCheckBox(tr("auto.overwrite", "Redo episodes that are already finished"))
         self.overwrite.setChecked(False)
         f.addRow("", self.overwrite)
@@ -130,6 +140,9 @@ class AutoDialog(QDialog):
                                            change=False))
         self.panel.show_clicked.connect(self._show_folder)
         self.panel.settings_clicked.connect(self._open_settings)
+        self.panel.alt_clicked.connect(self._on_alt_choice)
+        self._alt_for: tuple[str, list] = ("", [])   # the error's second way on: (kind, videos)
+        self._keep_voices_for: list[str] = []        # recap: keep the original voices
         lay.addWidget(self.panel)
         self._spent = 0.0
         self.log = QPlainTextEdit()
@@ -155,6 +168,8 @@ class AutoDialog(QDialog):
 
     def _mode_changed(self, *_a) -> None:
         self.minutes.setEnabled(self.mode.currentData() == "recap")
+        if hasattr(self, "check_box"):
+            self.check_box.setVisible(self.mode.currentData() == "dub")
 
     def _pick_out(self) -> None:
         d = QFileDialog.getExistingDirectory(self, tr("auto.out", "Save to:"), self.out.text())
@@ -168,13 +183,15 @@ class AutoDialog(QDialog):
             recap_minutes=self.minutes.value(), use_overlays=self.overlays.isChecked(),
             vertical=self.vertical.isChecked(), thumbnail=self.thumb.isChecked(),
             out_dir=self.out.text().strip(), vcodec=self.encoder.currentText(),
-            overwrite=self.overwrite.isChecked())
+            overwrite=self.overwrite.isChecked(), keep_voices_for=list(self._keep_voices_for),
+            stop_to_check=self.check_box.isChecked() and self.mode.currentData() == "dub")
 
     def _start(self) -> None:
         opts = self.options()
         saved = autop.options_dict(opts)
         saved.pop("overwrite", None)
         saved.pop("transcribe_only", None)
+        saved.pop("keep_voices_for", None)
         self.ctx.config.set(OPTIONS_KEY, saved)
         if opts.mode == "dub":
             self._relink_moved()
@@ -325,7 +342,8 @@ class AutoDialog(QDialog):
     def _done(self, results) -> None:
         self._ended()
         results = list(results or [])
-        bad = [r for r in results if r.status != "done"]
+        bad = [r for r in results if r.status not in ("done", "check")]
+        checks = [r for r in results if r.status == "check"]
         n = len(results)
         opts = getattr(self, "_opts", None)
         if bad:
@@ -338,11 +356,22 @@ class AutoDialog(QDialog):
             paused = all(r.ai for r in bad)
             where = (tr("auto.run.waiting", "{k} of {n} episode(s) wait for the AI") if paused
                      else tr("auto.run.failed", "{k} of {n} episode(s) failed"))
+            if any(r.why == "disk_full" for r in bad):
+                where = tr("auto.run.disk_full", "The disk is full — {k} of {n} episode(s) "
+                                                 "not finished")
             self.panel.set_error(
-                where.replace("{k}", str(len(bad))).replace("{n}", str(n)), lines, change=False,
-                hint=tr("auto.run.error_hint", "Continue runs them again — finished episodes "
-                                               "are skipped; Cancel stops here."),
-                settings=any(r.ai in FIX_IN_SETTINGS for r in bad), paused=paused)
+                where.replace("{k}", str(len(bad))).replace("{n}", str(n)), lines,
+                **self._fail_choices(bad, settings=any(r.ai in FIX_IN_SETTINGS for r in bad),
+                                     paused=paused))
+        elif checks:
+            self.panel.set_partial(
+                "", "", change=False,
+                title=tr("auto.run.check", "Translated: {n} episode(s) wait for your check")
+                .replace("{n}", str(len(checks))),
+                detail=tr("auto.run.check_next", "Open each one in Translate & Dub (its 🎙 button "
+                                                 "in Drama MG) and check the lines, names and "
+                                                 "glossary. Then press Continue here to voice "
+                                                 "them all."))
         elif opts is not None and opts.transcribe_only:
             self.panel.set_partial(
                 "", "", change=False, settings=no_ai_key(self.ctx.config),
@@ -356,6 +385,61 @@ class AutoDialog(QDialog):
                                 title=tr("auto.run.done", "Done — {n} episode(s) finished")
                                 .replace("{n}", str(n)))
         self._finish(autop.summary(results))
+
+    def _fail_choices(self, bad: list, settings: bool, paused: bool) -> dict:
+        """The error panel's buttons, as in the Dub tab: Open Settings when
+        the disk is full (the run stopped there); Try again / Keep the
+        original voices when removing them failed; Check again / Go on
+        anyway when an original's sound is a beep."""
+        out = {"change": False, "settings": settings, "paused": paused,
+               "hint": tr("auto.run.error_hint", "Continue runs them again — finished "
+                                                 "episodes are skipped; Cancel stops here.")}
+        self._alt_for = ("", [])
+        whys = {r.why for r in bad}
+        if "disk_full" in whys:
+            out.update(settings=True, paused=False,
+                       hint=tr("auto.run.disk_hint", "The run stopped: every later episode "
+                               "would fail the same way. Continue goes on with the episodes "
+                               "not finished yet once there is room; Cancel stops here."))
+        elif "bad_sound" in whys:
+            self._alt_for = ("bad_sound", [r.video for r in bad if r.why == "bad_sound"])
+            out.update(action=tr("dub.run.check_again", "Check again"),
+                       alt=tr("dub.run.go_on", "Go on anyway"),
+                       hint=tr("auto.run.bad_sound_hint", "Check again looks at the sound once "
+                               "more (after you download those episodes again). Go on anyway "
+                               "dubs them with the beep muted. Finished episodes are skipped; "
+                               "Cancel stops here."))
+        elif "separation" in whys:
+            self._alt_for = ("separation", [r.video for r in bad if r.why == "separation"])
+            out.update(action=tr("dub.run.try_again", "Try again"),
+                       alt=tr("dub.run.keep_voices", "Keep the original voices"),
+                       hint=tr("auto.run.sep_hint", "Try again removes the original voices "
+                               "once more. Keep the original voices makes those episodes with "
+                               "them left under the new voices. Finished episodes are skipped; "
+                               "Cancel stops here."))
+        return out
+
+    def _on_alt_choice(self) -> None:
+        """Keep the original voices / Go on anyway for the episodes that
+        stopped that way, then run again (finished episodes are skipped)."""
+        kind, videos = self._alt_for
+        if not kind or not videos:
+            return
+        if self.mode.currentData() == "recap":
+            if kind == "separation":
+                self._keep_voices_for = sorted(set(self._keep_voices_for) | set(videos))
+        else:
+            from app.engines.dub_engine import DubProject
+            field = "keep_voices" if kind == "separation" else "accept_bad_sound"
+            for video in videos:
+                try:
+                    p = DubProject.for_video(video)
+                    setattr(p, field, True)
+                    p.save()
+                except Exception:
+                    log.exception("could not save the choice for %s", video)
+        self._alt_for = ("", [])
+        self._start()
 
     def _failed(self, en: str, km: str) -> None:
         self._ended()

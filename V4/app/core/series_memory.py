@@ -75,6 +75,8 @@ class CastMember:
     ref_text: str = ""
     embedding: list[float] = field(default_factory=list)
     embed_method: str = ""       # "ecapa" | "mfcc"
+    gender_src: str = ""         # "user": set by hand, kept whatever the voice sounds like
+    voice_as: str = ""           # "F": a boy spoken by the woman's voice
     episodes: int = 0
     updated: float = 0.0
 
@@ -156,7 +158,7 @@ class SeriesMemory:
     def remember(self, *, name: str, gender: str, engine: str, voice: str,
                  rate: str, pitch: str, volume: str, ref_wav: str,
                  ref_text: str, embedding: list[float] | None,
-                 embed_method: str) -> CastMember:
+                 embed_method: str, gender_src: str = "", voice_as: str = "") -> CastMember:
         """Create or update a cast member; copies the voice sample into the
         series folder so it outlives the episode project."""
         name = name.strip()
@@ -166,6 +168,7 @@ class SeriesMemory:
             self.cast.append(m)
             m.episodes = 0
         m.gender, m.engine, m.voice = gender, engine or "auto", voice
+        m.gender_src, m.voice_as = ("user" if gender_src == "user" else ""), voice_as
         m.rate, m.pitch, m.volume = rate, pitch, volume
         if ref_wav and os.path.isfile(ref_wav):
             dest = self.folder / "voices" / f"{_safe(name)}.wav"

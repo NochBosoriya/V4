@@ -119,6 +119,11 @@ def _spk():
     return speaker_embed
 
 
+def _judges():
+    from app.engines import voice_judge  # numpy only; no Qt
+    return voice_judge
+
+
 def _make_whisper_entry(size: str) -> dict:
     return {
         "label": f"Whisper {size} (speech-to-text)",
@@ -177,6 +182,14 @@ MODELS: dict[str, dict] = {
         "check": lambda: _spk().model_present(),
         "dir": lambda: _spk().model_dir(),
         "files": lambda: _spk().FILES,
+    },
+    "voice-judges": {
+        "label": "Voice judges (tell men's, women's and children's voices apart)",
+        "kind": "files",
+        "size_mb": 85,
+        "check": lambda: _judges().model_present(),
+        "dir": lambda: _judges().model_dir(),
+        "files": lambda: _judges().FILES,
     },
 }
 

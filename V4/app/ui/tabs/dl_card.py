@@ -655,8 +655,8 @@ class ScanCard(QFrame):
         icon = QLabel("⬇", w)
         icon.setObjectName("dlEmptyIcon")
         icon.setAlignment(Qt.AlignCenter)
-        text = QLabel(tr("dl.card.empty", "Paste a video, playlist or series link above, "
-                                          "then press Scan."), w)
+        text = QLabel(tr("dl.card.empty3", "Paste a video, playlist or series link above — "
+                                           "it is read by itself."), w)
         text.setObjectName("dlEmptyText")
         text.setAlignment(Qt.AlignCenter)
         text.setWordWrap(True)

@@ -730,6 +730,14 @@ class OverlayTab(QWidget):
         self._ov_compose_timer.setSingleShot(True)
         self._ov_compose_timer.setInterval(120)
         self._ov_compose_timer.timeout.connect(self._compose_ov_preview)
+        # every change is saved by itself (the Export tab, Drama MG's
+        # "Process series" and the next start see it): no "Apply config"
+        # button since 19 Dec
+        self._autosave_on = False
+        self._ov_save_timer = QTimer(self)
+        self._ov_save_timer.setSingleShot(True)
+        self._ov_save_timer.setInterval(600)
+        self._ov_save_timer.timeout.connect(self._save_overlay_config)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
@@ -740,6 +748,10 @@ class OverlayTab(QWidget):
         self.tabs.currentChanged.connect(lambda _i: self._on_side_shown())
 
         self._load_last_overlay_config()
+        for sig in (self.srt_file.textChanged, self.sub_font.currentTextChanged,
+                    self.chroma_sim.valueChanged, self.ad_start.valueChanged):
+            sig.connect(self._schedule_ov_preview)
+        self._autosave_on = True          # not while the saved settings were put back
 
         QShortcut(QKeySequence.StandardKey.Undo, self, activated=self._on_undo)
         QShortcut(QKeySequence("Ctrl+Y"), self, activated=self._on_redo)
@@ -1067,11 +1079,6 @@ class OverlayTab(QWidget):
 
         # ---- footer ----------------------------------------------------------
         act = QHBoxLayout()
-        save_cfg_btn = QPushButton(tr("overlay.apply_cfg", "Apply config"))
-        save_cfg_btn.setToolTip(tr("overlay.apply_cfg_tip", "The Export tab and the series "
-                                                            "pipeline use these overlays"))
-        save_cfg_btn.clicked.connect(self._on_apply_config)
-        act.addWidget(save_cfg_btn)
         prev_btn = QPushButton(tr("overlay.preview10", "Preview 10s render"))
         prev_btn.setToolTip(tr("overlay.preview10_tip", "Renders 10 seconds from the frame shown, "
                                                         "with every overlay and the subtitles"))
@@ -1189,11 +1196,6 @@ class OverlayTab(QWidget):
         except Exception:
             log.exception("could not persist overlay config")
 
-    def _on_apply_config(self):
-        self._save_overlay_config()
-        self.ov_status.setText(tr("overlay.applied", "Saved: the Export tab and the series "
-                                                     "pipeline use these overlays."))
-
     def _load_last_overlay_config(self):
         try:
             d = self.ctx.config.get(OVERLAY_LAST_KEY, None)
@@ -1252,8 +1254,10 @@ class OverlayTab(QWidget):
             if ask:
                 QMessageBox.information(
                     self, tr("overlay.title", "Overlay"),
-                    _msg("Select a source video first (Import tab).",
-                         "សូមជ្រើសរើសវីដេអូប្រភពជាមុនសិន (ផ្ទាំង Import)។"))
+                    _msg("Open a video first: preview one in Drama MG, or open it in "
+                         "Translate & Dub.",
+                         "សូមបើកវីដេអូជាមុនសិន៖ មើលវីដេអូមួយក្នុង “បណ្ណាល័យរឿង” ឬបើកវាក្នុង "
+                         "“បកប្រែ និងបញ្ចូលសំឡេង”។"))
             return
         self._ov_video = path
         self.ov_video_lbl.setText(os.path.basename(path))
@@ -1313,6 +1317,8 @@ class OverlayTab(QWidget):
 
     def _schedule_ov_preview(self, *_a) -> None:
         self._ov_compose_timer.start()
+        if self._autosave_on:
+            self._ov_save_timer.start()
 
     def _compose_ov_preview(self) -> None:
         if self._ov_frame is None:
@@ -1537,18 +1543,21 @@ class OverlayTab(QWidget):
         line.setStyleSheet("color: #30363d;")
         sv.addWidget(line)
 
-        self.translate_btn = QPushButton(tr("poster.translate", "Translate title (3 options)"))
-        self.translate_btn.clicked.connect(self._on_translate_title)
-        sv.addWidget(self.translate_btn)
+        # one button for the two kinds of 3 options (#85)
+        from PySide6.QtWidgets import QMenu
+        self.options_btn = QPushButton(tr("poster.options", "3 title options"))
+        self.options_btn.setToolTip(tr(
+            "poster.options_tip2", "Translate the title: three translations of the poster's "
+            "title. New title ideas: three short, click-worthy titles written by the AI from "
+            "the title in the box below, else the video's name. Both in the language above; "
+            "pick one below."))
+        opt_menu = QMenu(self.options_btn)
+        opt_menu.addAction(tr("poster.translate2", "Translate the title"), self._on_translate_title)
+        opt_menu.addAction(tr("poster.ideas2", "New title ideas from the story"), self._on_ideas)
+        self.options_btn.setMenu(opt_menu)
+        sv.addWidget(self.options_btn)
         self.translate_row = _make_progress_row(tr("poster.translating", "Translating title…"))
         sv.addWidget(self.translate_row)
-        self.ideas_btn = QPushButton(tr("poster.ideas", "AI title ideas (3 options)"))
-        self.ideas_btn.setToolTip(tr(
-            "poster.ideas_tip", "Three short, click-worthy titles in the language above, "
-                                "written by the AI from the story (the Recap tab's story, "
-                                "else the video's name)."))
-        self.ideas_btn.clicked.connect(self._on_ideas)
-        sv.addWidget(self.ideas_btn)
         self.ideas_row = _make_progress_row(tr("poster.ideas_running", "Writing title ideas…"))
         sv.addWidget(self.ideas_row)
 
@@ -1612,18 +1621,17 @@ class OverlayTab(QWidget):
         style_box = QGroupBox(tr("poster.style", "Style overrides"))
         form = QFormLayout(style_box)
 
-        self.gold_btn = QPushButton(tr("poster.gold", "Gold brush style"))
-        self.gold_btn.setToolTip(tr(
-            "poster.gold_tip", "A drama-poster title: metallic gold letters with a dark "
-                               "outline and a warm glow on a black ink-brush stroke, with "
-                               "a few sparkles."))
-        self.gold_btn.clicked.connect(self._on_gold_preset)
         preset_row = QWidget()
         prl = QHBoxLayout(preset_row)
         prl.setContentsMargins(0, 0, 0, 0)
-        prl.addWidget(self.gold_btn)
         self.quick_style = QComboBox()
         self.quick_style.addItem(tr("poster.quick_style", "Thumbnail styles…"), "")
+        # the gold brush look is one more style in the list (#86)
+        self.quick_style.addItem(tr("poster.gold", "Gold brush style"), "gold")
+        self.quick_style.setItemData(1, tr(
+            "poster.gold_tip", "A drama-poster title: metallic gold letters with a dark "
+                               "outline and a warm glow on a black ink-brush stroke, with "
+                               "a few sparkles."), Qt.ItemDataRole.ToolTipRole)
         for sid, label in THUMB_STYLE_LABELS.items():
             self.quick_style.addItem(tr(f"thumb.style.{sid}", label), sid)
         self.quick_style.activated.connect(self._on_quick_style)
@@ -1786,27 +1794,29 @@ class OverlayTab(QWidget):
         self.set_thumb_row = _make_progress_row(
             tr("poster.setting_thumb", "Putting the picture into the video…"))
         ev.addWidget(self.set_thumb_row)
+        # one Export button and one Templates button, each with its choices (#87)
         er1 = QHBoxLayout()
-        png_btn = QPushButton(tr("poster.export_png", "Export PNG/JPG"))
-        png_btn.clicked.connect(self._on_export_image)
-        er1.addWidget(png_btn)
-        var_btn = QPushButton(tr("poster.export_variants", "Export 9:16 && 16:9"))
-        var_btn.clicked.connect(self._on_export_variants)
-        er1.addWidget(var_btn)
+        exp_btn = QPushButton(tr("poster.export_pic", "Export picture"))
+        exp_menu = QMenu(exp_btn)
+        exp_menu.addAction(tr("poster.export_png2", "This picture (PNG / JPG)…"),
+                           self._on_export_image)
+        exp_menu.addAction(tr("poster.export_variants2", "9:16 and 16:9 versions…"),
+                           self._on_export_variants)
+        exp_btn.setMenu(exp_menu)
+        er1.addWidget(exp_btn)
+        tpl_btn = QPushButton(tr("poster.templates", "Style templates"))
+        tpl_menu = QMenu(tpl_btn)
+        tpl_menu.addAction(tr("poster.save_tpl2", "Save this style as a template…"),
+                           self._on_save_template)
+        tpl_menu.addAction(tr("poster.apply_tpl", "Apply template to folder…"),
+                           self._on_apply_template_folder)
+        tpl_btn.setMenu(tpl_menu)
+        er1.addWidget(tpl_btn)
         ev.addLayout(er1)
         self.variants_row = _make_progress_row(tr("poster.exporting", "Exporting variants…"))
         ev.addWidget(self.variants_row)
-        er2 = QHBoxLayout()
-        save_tpl_btn = QPushButton(tr("poster.save_tpl", "Save style template"))
-        save_tpl_btn.clicked.connect(self._on_save_template)
-        er2.addWidget(save_tpl_btn)
-        apply_tpl_btn = QPushButton(tr("poster.apply_tpl", "Apply template to folder…"))
-        apply_tpl_btn.clicked.connect(self._on_apply_template_folder)
-        er2.addWidget(apply_tpl_btn)
-        ev.addLayout(er2)
-        self.auto_per_check = QCheckBox(
-            tr("poster.auto_per", "Auto per poster (OCR + translate each)"))
-        ev.addWidget(self.auto_per_check)
+        # no "Auto per poster" box since 19 Dec: "Translate the titles of many
+        # pictures…" reads and translates each picture in its own look
         self.batch_row = _make_progress_row(tr("poster.batch_running", "Batch running…"))
         ev.addWidget(self.batch_row)
         self.batch_list = QListWidget()
@@ -1825,7 +1835,7 @@ class OverlayTab(QWidget):
     def showEvent(self, ev):  # noqa: N802
         p = getattr(self.ctx, "poster_path", None)
         if p and os.path.exists(p) and p != getattr(self, "_image_path", None):
-            self._use_file_picture(p)        # an image sent from the Import tab
+            self._use_file_picture(p)        # the picture used here last
             self.tabs.setCurrentIndex(0)
         super().showEvent(ev)
         self._on_side_shown()
@@ -1975,7 +1985,7 @@ class OverlayTab(QWidget):
                           from_strip=True)
 
     def _use_file_picture(self, path: str) -> None:
-        """An image file of the user's (Load image…, a drop, the Import tab)."""
+        """An image file of the user's (Load image…, a drop)."""
         self.pv_strip.clearSelection()
         self._use_picture(path, 0.5, 0.4, from_strip=False)
 
@@ -2011,6 +2021,9 @@ class OverlayTab(QWidget):
         sid = self.quick_style.itemData(index)
         self.quick_style.setCurrentIndex(0)
         if not sid:
+            return
+        if sid == "gold":
+            self._on_gold_preset()
             return
         from PySide6.QtGui import QImageReader
 
@@ -2887,15 +2900,16 @@ class OverlayTab(QWidget):
         tpl = tpls.get(name) or {}
         spec = tpl.get("spec") or dict(self._spec_dict)
         text = str(tpl.get("text") or self.title_edit.text())
-        auto = self.auto_per_check.isChecked()
+        auto = False      # each picture's own title: "Translate the titles of many pictures…"
         lang = str(self.poster_lang.currentData() or "km")
-        if not auto and not text:
+        if not text:
+            many = tr("poster.auto_batch", "Translate the titles of many pictures…")
             QMessageBox.information(
                 self, tr("poster.title", "Poster"),
-                _msg("The template has no title text; enable 'Auto per poster' "
-                     "or set a title.",
-                     "គំរូនេះគ្មានអត្ថបទចំណងជើងទេ — សូមបើក 'Auto per poster' "
-                     "ឬកំណត់ចំណងជើង។"))
+                _msg("The template has no title text: type a title first. To translate "
+                     f"each picture's own title, use '{many}'.",
+                     "គំរូនេះគ្មានអត្ថបទចំណងជើងទេ៖ សូមវាយចំណងជើងជាមុនសិន។ ដើម្បីបកប្រែ"
+                     f"ចំណងជើងរបស់រូបភាពនីមួយៗ សូមប្រើ '{many}'។"))
             return
         self.batch_list.clear()
         self.batch_list.setVisible(True)

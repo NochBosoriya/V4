@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
 
 # OpenCV must not start OpenCL (no part of the app uses it — all OpenCV work is
 # on numpy arrays): once the startup probe has initialised CUDA in one worker
@@ -17,6 +18,9 @@ from app.core.i18n import set_language, tr  # noqa: E402
 from app.core.logger import get_logger  # noqa: E402
 
 log = get_logger("ui_main")
+
+# Windows taskbar identity; build_installer.py gives its shortcuts the same id
+APP_USER_MODEL_ID = "RecapStudio.App"
 
 
 def _build_context():
@@ -38,6 +42,43 @@ def _build_context():
     pool = WorkerPool()
     return AppContext(config=config, ai=ai, library=library,
                       downloads=downloads, pool=pool)
+
+
+def _startup_error_text(e: BaseException) -> str:
+    """The start-up error for the message box: what failed, on which file or
+    folder (a PermissionError's repr leaves the path out: 22 Dec a user saw
+    only "PermissionError(13, 'Access is denied')"), where in the code, and
+    a report file in TEMP the user can send."""
+    import tempfile
+    import traceback
+
+    from app.core import logger as _logger
+
+    path = getattr(e, "filename", None)
+    lines = [tr("startup.fatal", "RecapStudio failed to start:"), f"{type(e).__name__}: {e}"]
+    if path:
+        lines.append(tr("startup.fatal_path", "File or folder: {path}").replace("{path}", str(path)))
+    if isinstance(e, PermissionError):
+        lines.append(tr("startup.fatal_denied",
+                        "Windows refused access to it. Check that your antivirus (or "
+                        "Windows Security → Ransomware protection → Controlled folder "
+                        "access) allows RecapStudio, and that this folder belongs to "
+                        "your Windows user."))
+    frames = traceback.extract_tb(e.__traceback__)
+    where = next((f for f in reversed(frames) if "app" in Path(f.filename).parts), None)
+    if where is not None:
+        lines.append(f"({Path(where.filename).name}:{where.lineno} {where.name})")
+    try:
+        report = Path(tempfile.gettempdir()) / "RecapStudio-startup-error.txt"
+        report.write_text("\n".join(lines) + "\n\n" + "".join(
+            traceback.format_exception(type(e), e, e.__traceback__)), encoding="utf-8")
+        lines.append(tr("startup.fatal_report", "Details saved in: {path}")
+                     .replace("{path}", str(report)))
+    except Exception:   # noqa: BLE001 - no usable TEMP: the message box still shows
+        pass
+    if _logger.LOG_FILE is not None:
+        lines.append(tr("startup.fatal_log", "Log: {path}").replace("{path}", str(_logger.LOG_FILE)))
+    return "\n".join(lines)
 
 
 def _register_bundled_fonts() -> None:
@@ -228,7 +269,21 @@ def run() -> int:
 
     from app.version import BUILD_DATE, __version__
 
+    if sys.platform == "win32":
+        # its own taskbar identity: without it Windows groups the window
+        # under Python (RecapStudio.exe is a renamed pythonw) and shows
+        # Python's icon instead of ours; the installer's shortcuts carry the
+        # same id
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+        except Exception:  # noqa: BLE001 - only the taskbar icon is affected
+            pass
     app = QApplication.instance() or QApplication(sys.argv)
+    icon = Path(__file__).resolve().parent / "assets" / "icon.png"
+    if icon.is_file():
+        from PySide6.QtGui import QIcon
+        app.setWindowIcon(QIcon(str(icon)))
     app.setApplicationName("RecapStudio")
     app.setOrganizationName("RecapStudio")
     app.setApplicationVersion(__version__)
@@ -236,6 +291,9 @@ def run() -> int:
              sys.version.split()[0])
     _register_bundled_fonts()
     theme.apply(app)
+    # the mouse wheel scrolls the page, it does not change a choice
+    from app.ui.widgets import install_no_wheel_change
+    install_no_wheel_change(app)
 
     try:
         ctx = _build_context()
@@ -243,9 +301,7 @@ def run() -> int:
         # Anything failing this early deserves a visible message, not a crash.
         from PySide6.QtWidgets import QMessageBox
         log.exception("startup failed: %r", e)
-        QMessageBox.critical(
-            None, "RecapStudio",
-            tr("startup.fatal", "RecapStudio failed to start:") + f"\n{e!r}")
+        QMessageBox.critical(None, "RecapStudio", _startup_error_text(e))
         return 1
 
     from app.ui.main_window import MainWindow

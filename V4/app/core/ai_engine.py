@@ -106,6 +106,8 @@ _BUSY_BLOCK_S = 300          # model overloaded ("high demand", HTTP 503/529): s
 # 1,700 answers in the user's logs came in under 36 s, except from a free
 # Gemini Flash that took 2-5 minutes (or never came): with somewhere else to
 # go, waiting longer only holds the job up. The last model gets _HTTP_TIMEOUT.
+# (a caller may allow more: chat(wait_s=…), for the one request a whole dub
+# is built on)
 _FALLBACK_READ_S = 90
 _BUSY_MARKERS = ("high demand", "overloaded", "currently unavailable")
 # A model still overloaded when the route has nothing else left (the chosen
@@ -469,6 +471,23 @@ def _reply_error(provider: str, data: Any) -> ProviderError:
         km=f"{provider} បានឆ្លើយតបដោយគ្មានចម្លើយ៖ {msg[:400]}",
         provider=provider, status_code=code,
         retryable=code is not None and code in _RETRYABLE_STATUS)
+
+
+_KEY_PROJECTS_SETTING = "ai.key_projects"   # #110: "<provider>:<key hash>" -> project
+_PROJECT_RE = re.compile(r"project_number:(\d+)")
+
+
+def _refused_project(message: str) -> str:
+    """The Google project a refusal names ("consumer 'project_number:123'"),
+    or ""."""
+    m = _PROJECT_RE.search(message or "")
+    return m.group(1) if m else ""
+
+
+def _per_minute_refusal(low: str) -> bool:
+    """A refusal that names a per-minute limit (and no daily one)."""
+    return (("per minute" in low or "perminute" in low)
+            and "per day" not in low and "perday" not in low)
 
 
 def _quota_hint(message: str) -> str:
@@ -1195,7 +1214,10 @@ class AIEngine:
              system: str | None = None, temperature: float = 0.7,
              max_tokens: int = 4096, json_mode: bool = False,
              cancel: threading.Event | None = None,
-             images: list[tuple[str, bytes]] | None = None) -> ChatResult:
+             images: list[tuple[str, bytes]] | None = None,
+             wait_s: int = 0) -> ChatResult:
+        """`wait_s`: how long the route's own model may take to answer although
+        another model could (more than _FALLBACK_READ_S)."""
         self.check_budget()
         self._check_any_key()
         attempts = self._resolve_targets(feature, provider, model)
@@ -1316,7 +1338,10 @@ class AIEngine:
                     # within Google's free per-minute limit, and past a hold
                     # after a refusal (#50, #51)
                     self._pace_wait(prov, mdl, waiter)
-                    self._tls.read_s = _FALLBACK_READ_S if later is not None else 0
+                    self._tls.read_s = (
+                        0 if later is None else
+                        max(_FALLBACK_READ_S, int(wait_s) if (prov, mdl) == attempts[0] else 0))
+                    asked_at = time.time()
                     try:
                         result = self._call_with_retries(
                             prov, key, mdl, messages, system, temperature,
@@ -1336,9 +1361,11 @@ class AIEngine:
                                                 f"{after} s — trying once more")
                                 tried_keys.discard(key)
                                 continue
-                            # skip it on the next calls too while it hangs
-                            self._blocked_models[(prov, mdl)] = time.time() + _TIMEOUT_BLOCK_S
-                            self._block_kind[(prov, mdl)] = "timeout"
+                            if self._hangs(prov, mdl, asked_at):
+                                # skip it on the next calls too while it hangs
+                                self._blocked_models[(prov, mdl)] = (time.time()
+                                                                     + _TIMEOUT_BLOCK_S)
+                                self._block_kind[(prov, mdl)] = "timeout"
                             if later is not None and (prov, mdl) not in slow_retried:
                                 # given only _FALLBACK_READ_S because another
                                 # model could answer: if none does, it is
@@ -1383,6 +1410,20 @@ class AIEngine:
                                 log.info("%s key %s: daily quota used up on %s — the next key",
                                          prov, _mask_key(key), mdl)
                                 continue    # the next key, same model
+                            project = _refused_project(exc.en)
+                            if project:
+                                # #110: Google named the key's project. Only
+                                # that project's keys wait; keys of other
+                                # projects go on at once. (23 Dec: one model-
+                                # wide hold after each refusal walked through
+                                # 35 refused keys of 11 projects for 19 min
+                                # and never reached the 36 keys that worked.)
+                                hold = self._project_refused(prov, mdl, key, project,
+                                                             wait_s if wait_s <= 120 else 0)
+                                log.info("%s key %s: refused on %s (per-minute limit of "
+                                         "project %s) — that project's keys wait %.0f s",
+                                         prov, _mask_key(key), mdl, project, hold)
+                                continue    # the next key: another project may answer
                             # a per-minute limit, named or bare ("Resource has
                             # been exhausted"): Google counts it for the whole
                             # project, so the other keys are refused alike —
@@ -1443,7 +1484,10 @@ class AIEngine:
                     finally:
                         self._tls.read_s = 0
                     # success
+                    AIEngine._last_ok[(prov, mdl)] = time.time()
+                    AIEngine._late_row.pop((prov, mdl), None)
                     self._pace_ok(prov, mdl)
+                    self._project_ok(prov, mdl, key)
                     text, in_t, out_t = result
                     try:
                         self.config.record_usage(prov, mdl, in_t, out_t)
@@ -1617,6 +1661,22 @@ class AIEngine:
     _pace_learned: dict = {}
     _pace_noted: dict = {}
 
+    # (provider, model) -> when it last answered / answers in a row that never came
+    _last_ok: dict = {}
+    _late_row: dict = {}
+
+    def _hangs(self, prov: str, mdl: str, asked_at: float) -> bool:
+        """After an answer that did not come in time: is the model hanging,
+        so that the next requests should skip it for a while? Not when it
+        answered another request meanwhile, nor on the first miss of a model
+        that answered within the last minutes: that one answer was slow. (In
+        the user's logs the bigger Gemini model had answered 15-19 requests in
+        the five minutes before, one took over 90 s, and for the next ten
+        minutes the small model did its work, 20-70 requests each time.)"""
+        row = AIEngine._late_row[(prov, mdl)] = AIEngine._late_row.get((prov, mdl), 0) + 1
+        ok = AIEngine._last_ok.get((prov, mdl), 0.0)
+        return not (ok >= asked_at or row < 2 and time.time() - ok < _TIMEOUT_BLOCK_S)
+
     def _pace_limit(self, prov: str, mdl: str) -> int:
         """Requests a minute this app sends to a Gemini model (0 = no pacing:
         not Gemini, or Settings → "Keep to Google's free per-minute limits"
@@ -1689,6 +1749,80 @@ class AIEngine:
 
     def _pace_ok(self, prov: str, mdl: str) -> None:
         AIEngine._pace_strikes.pop((prov, mdl), None)
+
+    # -- #110: per-minute refusals per Google project ------------------------
+    # (provider, key hash) -> Google project number, learned from refusals
+    # ("… for consumer 'project_number:123'") and kept in the settings, so the
+    # next run knows which keys share a project before they are refused
+    _key_project: dict = {}
+    _key_project_loaded: bool = False
+    # (provider, model, project) -> refusals in a row (the hold doubles)
+    _project_strikes: dict = {}
+
+    def _key_hash(self, key: str) -> str:
+        import hashlib
+        return hashlib.sha256(key.strip().encode("utf-8")).hexdigest()[:16]
+
+    def _load_key_projects(self) -> None:
+        if AIEngine._key_project_loaded:
+            return
+        AIEngine._key_project_loaded = True
+        try:
+            saved = self.config.get(_KEY_PROJECTS_SETTING) or {}
+        except Exception:
+            saved = {}
+        if isinstance(saved, dict):
+            for k, v in saved.items():
+                prov, _, h = str(k).partition(":")
+                if h and v:
+                    AIEngine._key_project.setdefault((prov, h), str(v))
+
+    def _save_key_projects(self) -> None:
+        try:
+            self.config.set(_KEY_PROJECTS_SETTING, {
+                f"{p}:{h}": proj for (p, h), proj in AIEngine._key_project.items()})
+        except Exception:   # noqa: BLE001 - only a hint for the next run
+            log.debug("could not save the key projects", exc_info=True)
+
+    def _project_refused(self, prov: str, mdl: str, key: str, project: str,
+                         wait_s: float = 0.0) -> float:
+        """A per-minute refusal naming `project`: every key known to be on
+        it rests on `mdl` (Google's retryDelay, else 15 s doubling up to
+        120 s while refusals go on). Returns the rest."""
+        self._load_key_projects()
+        h = self._key_hash(key)
+        with AIEngine._pace_lock:
+            if AIEngine._key_project.get((prov, h)) != project:
+                AIEngine._key_project[(prov, h)] = project
+                changed = True
+            else:
+                changed = False
+            s_key = (prov, mdl, project)
+            n = AIEngine._project_strikes.get(s_key, 0) + 1
+            AIEngine._project_strikes[s_key] = n
+            hold = (min(wait_s + 1.0, _HOLD_STEPS[-1]) if wait_s > 0
+                    else _HOLD_STEPS[min(n, len(_HOLD_STEPS)) - 1])
+            until = time.time() + hold
+            same = {hh for (p, hh), proj in AIEngine._key_project.items()
+                    if p == prov and proj == project}
+        if changed:
+            self._save_key_projects()
+        try:
+            keys = [k.key for k in self.config.get_keys(prov)]
+        except Exception:
+            keys = [key]
+        for k in keys:
+            if k == key or self._key_hash(k) in same:
+                old = self._key_rest.get((prov, k, mdl))
+                if old and old[0] >= until:
+                    continue        # already resting longer (e.g. its day is used up)
+                self._key_rest[(prov, k, mdl)] = (until, "minute")
+        return hold
+
+    def _project_ok(self, prov: str, mdl: str, key: str) -> None:
+        project = AIEngine._key_project.get((prov, self._key_hash(key)))
+        if project:
+            AIEngine._project_strikes.pop((prov, mdl, project), None)
 
     @staticmethod
     def _learn_pace(prov: str, mdl: str, exc: BaseException) -> None:
@@ -2197,9 +2331,14 @@ class AIEngine:
     def _status_from_check(res: KeyCheckResult) -> str:
         if res.valid:
             return "valid"
+        low = res.message.lower()
+        if res.quota and "http 429" in low and _per_minute_refusal(low):
+            # #108: a per-minute refusal (checking many keys at once trips
+            # the project's "requests per minute" limit) is not a used-up
+            # quota: it passes within a minute and the key still works
+            return "cooldown"
         if res.quota:
             return "exhausted"
-        low = res.message.lower()
         if "http 429" in low or "rate limit" in low or "rate_limit" in low:
             return "cooldown"
         if ("http 401" in low or "http 403" in low or "unauthorized" in low
@@ -2679,6 +2818,7 @@ if __name__ == "__main__":
 
     print("overloaded or slow models:")
     cfg = ConfigManager(pathlib.Path(tempfile.mkdtemp()) / "t5.db")
+    cfg.set("ai.gemini_pace", False)       # the pace has its own tests, below: no real waits here
     cfg.set_route("translate_draft", Route(provider="gemini", model="busy-model"))
     cfg.set("provider.gemini.fallback_models", ["quick-model"])
     cfg.add_keys("gemini", ["gk-1", "gk-2", "gk-3"])
@@ -2783,6 +2923,7 @@ if __name__ == "__main__":
 
     print("one Gemini key's own quota (per minute / per day):")
     cfg = ConfigManager(pathlib.Path(tempfile.mkdtemp()) / "t6.db")
+    cfg.set("ai.gemini_pace", False)
     cfg.set_route("translate_draft", Route(provider="gemini", model="m1"))
     cfg.set("provider.gemini.fallback_models", [])
     cfg.add_keys("gemini", ["qk-A", "qk-B", "qk-C"])
@@ -2856,6 +2997,7 @@ if __name__ == "__main__":
     check("…and the next request goes straight to it", asked[0][1] == "m2")
     cfg.close()
     cfg = ConfigManager(pathlib.Path(tempfile.mkdtemp()) / "t7.db")
+    cfg.set("ai.gemini_pace", False)
     cfg.set_route("translate_draft", Route(provider="gemini", model="m1"))
     cfg.set("provider.gemini.fallback_models", [])
     cfg.add_keys("gemini", ["solo"])
@@ -2876,6 +3018,7 @@ if __name__ == "__main__":
 
     print("busy or per-minute models are asked again before a pause (25/26 Nov):")
     cfg = ConfigManager(pathlib.Path(tempfile.mkdtemp()) / "t8.db")
+    cfg.set("ai.gemini_pace", False)
     cfg.set_route("translate_draft", Route(provider="gemini", model="lite",
                                            fallback_provider="gemini", fallback_model="lite31"))
     cfg.set("provider.gemini.fallback_models", ["flash"])
@@ -2889,6 +3032,8 @@ if __name__ == "__main__":
         AIEngine._blocked_models.clear()
         AIEngine._block_kind.clear()
         AIEngine._key_rest.clear()
+        AIEngine._last_ok.clear()
+        AIEngine._late_row.clear()
         asked.clear()
 
     # 16:23 on 25 Nov: another dub batch had left "lite" and "lite31" for a
@@ -2950,12 +3095,15 @@ if __name__ == "__main__":
     limits.clear()
     for k in ("dk-A", "dk-B"):
         for m in ("lite", "lite31", "flash"):
-            limits[(k, m)] = ("minute", 30.0)
+            limits[(k, m)] = ("minute", 1.0)
+    _hold_max, _key_max = _HOLD_MAX_S, _MAX_KEY_WAIT_S
+    _HOLD_MAX_S, _MAX_KEY_WAIT_S = 2.0, 2       # the same allowances, used up in seconds
     try:
         eng.chat(feature="translate_draft", messages=msg)
         mn = None
     except ProviderError as exc:
         mn = exc
+    _HOLD_MAX_S, _MAX_KEY_WAIT_S = _hold_max, _key_max
     check("still at the per-minute limit when the wait allowance is used: 'busy', "
           "not 'out of credit'",
           mn is not None and ai_failure_kind(mn) == "busy")
@@ -2997,6 +3145,7 @@ if __name__ == "__main__":
 
     print("a slow model with nothing else left (27 Nov 03:36 / 04:11):")
     cfg = ConfigManager(pathlib.Path(tempfile.mkdtemp()) / "t9.db")
+    cfg.set("ai.gemini_pace", False)
     cfg.set_route("translate_draft", Route(provider="gemini", model="slowlite",
                                            fallback_provider="gemini", fallback_model="spent"))
     cfg.set("provider.gemini.fallback_models", [])
@@ -3054,8 +3203,66 @@ if __name__ == "__main__":
           and [w for m, w in waits if m == "slowlite"]
           == [_FALLBACK_READ_S, _HTTP_TIMEOUT[1], _HTTP_TIMEOUT[1]])
     fresh()
+
+    print("one slow answer is no hanging model (24 Dec):")
+    cfg.set_route("translate_polish", Route(provider="gemini", model="big",
+                                            fallback_provider="gemini", fallback_model="small"))
+    cfg.set("provider.gemini.fallback_models", [])
+    late: set[int] = set()              # which of the big model's requests get no answer
+    log_m: list[str] = []
+
+    def big_or_small(provider, key, model, *a, **k):
+        log_m.append(model)
+        waits.append((model, int(getattr(eng._tls, "read_s", 0) or 0)))
+        if model == "big" and log_m.count("big") in late:
+            err = ProviderError("gemini/big did not answer within 90 s.", provider=provider,
+                                retryable=True)
+            err.timeout, err.after = True, 90
+            raise err
+        return model, 1, 1
+
+    eng._dispatch_chat = big_or_small
+
+    def ask(n, **kw):
+        return [eng.chat(feature="translate_polish", messages=msg, **kw).text for _ in range(n)]
+
+    late = {3}
+    got = ask(5)
+    check(f"after one slow answer the next request asks the big model again: {got}",
+          got == ["big", "big", "small", "big", "big"])
+    fresh()
+    log_m.clear()
+    late = {3, 4}
+    got = ask(6)
+    check(f"two in a row: it is skipped for ten minutes: {got}",
+          got == ["big", "big", "small", "small", "small", "small"] and log_m.count("big") == 4)
+    fresh()
+    log_m.clear()
+    late = {1}
+    got = ask(3)
+    check(f"a model that has not answered at all yet: skipped at once: {got}",
+          got == ["small"] * 3 and log_m.count("big") == 1)
+    fresh()
+    AIEngine._last_ok[("gemini", "big")] = time.time()
+    check("a model that answered another request meanwhile is not hanging, whatever the row",
+          not eng._hangs("gemini", "big", time.time() - 90)
+          and not eng._hangs("gemini", "big", time.time() - 90)
+          and eng._hangs("gemini", "big", time.time() + 5))
+    fresh()
+    log_m.clear()
+    late, waits[:] = set(), []
+    ask(1, wait_s=240)
+    ask(1)
+    check(f"a request may wait longer for the route's own model: {waits}",
+          waits == [("big", 240), ("big", _FALLBACK_READ_S)])
+    late = {log_m.count("big") + 1}
+    waits.clear()
+    ask(1, wait_s=240)
+    check(f"…not for the model after it: {waits}", waits == [("big", 240), ("small", 0)])
+    fresh()
     cfg.close()
     cfg = ConfigManager(pathlib.Path(tempfile.mkdtemp()) / "t10.db")
+    cfg.set("ai.gemini_pace", False)
     cfg.add_keys("gemini", ["fk"])
     cfg.set_route("translate_polish", Route(provider="gemini", model="gemini-3.6-flash",
                                             fallback_provider="gemini",

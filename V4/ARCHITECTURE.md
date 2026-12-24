@@ -591,11 +591,15 @@ CHAR_ENGINES = ["auto", "edge", "edge+clone", "f5tts", "voxcpm", "cosyvoice",
 # "auto" for Khmer = edge+seedvc when Seed-VC is installed and an NVIDIA GPU
 # has >= 4 GB; otherwise edge+clone (OpenVoice).
 @dataclass Character: id, name, gender, ref_wav, ref_text, ref_custom, engine,
-                      voice, rate, pitch, volume, line_count, talk_seconds
-@dataclass DubLine:   start, end, source, text, speaker, status, needed, tts_key
+                      voice, rate, pitch, volume, line_count, talk_seconds,
+                      voice_as ("F": a boy, spoken by the woman's voice)
+@dataclass DubLine:   start, end, source, text, speaker, status, needed, tts_key,
+                      voice_ev, voice_child (voice_judge), thought, thought_src
 @dataclass GlossaryTerm: source, target, note
 @dataclass DubOptions: target_lang, source_lang, whisper_size, use_demucs,
-                       num_speakers, voice_mode, quality, max_tempo, ...
+                       num_speakers, voice_mode ("pair" | "clone" | "preset" |
+                       "narrator"), quality, wording ("story" | "plain"),
+                       thought_voice ("echo" | "room" | "off"), max_tempo, ...
 class DubProject: for_video(video, options) / load(path) / save();
                   steps, invalidate_from(step), next_step(), slot(i), max_chars(i)
                   relink(project_json, video): an earlier project for a moved
@@ -631,6 +635,64 @@ def split_segments(segments) -> list[DubLine]; def cluster_speakers(X, num=0) ->
 def build_reference(wav, lines, out_wav) -> (path, transcript) | None
 def convert_voice(src_wav, src_sample_wav, ref_wav, out_wav, cancel=None) -> str
 ```
+Who speaks, man or woman (2026-12-24, #112; measured on one drama checked by
+hand, 2,840 lines, and the 142 hardest lines of seven more: 99.65 % and 119):
+- `_judge_voices()` in the speakers step: two small models hear every line
+  (`app/engines/voice_judge.py`, model id `voice-judges`, 85 MB, downloaded on
+  first use; A: ECAPA man / woman, MIT; B: CED-small sound tagger, man / woman /
+  child speaking, Apache-2.0). `weigh()` adds the pitch and gives log odds,
+  > 0 = a woman's or child's voice; `settle()` lets lines with alike prints and
+  near neighbours decide together. Kept as `DubLine.voice_ev` (0 = not judged)
+  and `voice_child` (≥ `CHILD`: like a child).
+- Characters: `voice_judge.group()` at every length, also in place of
+  Deepgram's labels; the prints are kept in `voice_prints.npz`. A redo finds
+  the earlier characters again by voice (`_found_again`, ≥ 0.85 alike), not by
+  number, so names and hand-set genders stay with their voice.
+- `_detect_genders()`: a character's gender is the side of its clearly heard
+  talk time. `_other_side()` leans each line towards its character
+  (`voice_judge.lean`): lines sure of the other side switch (`gender_src`
+  "voice"), doubtful ones ask the AI, and one squeaky person (`_one_voice`)
+  is never split.
+- `_step_glossary()`: the story may name and age a character but not turn a
+  clearly heard man into a woman; a boy (`_boys_voice`) gets a boy's words
+  and the woman's voice (`gender` "M", `voice_as` "F"). One name, one side and
+  alike voices = one character (`_join_same`). If a single voice says every
+  part, what was heard is dropped and the story decides.
+- `voice_side()` / `voice_of()` = the voice that speaks; `gender` /
+  `gender_of()` = the wording. `_voice_unclear()` = the yellow lines.
+- `merge_fragments` never joins a man's and a woman's line; joined pieces add
+  their `voice_ev`.
+Names, speakers, address words (2026-12-24, tested on real scenes):
+- `_step_glossary()` sends the whole story (`_STORY_LETTERS`) to the bigger
+  model (`translate_polish`, up to 240 s). Every character's name becomes a
+  term with its spelling in the dub's language, and so does each short form
+  (三柱 for 沈三柱): names stayed Chinese in finished dubs. `_real_name()`
+  refuses a "name" nobody says (食客, "Speaker 3").
+- `_ai_check_speakers()`: scenes of about `_SCENE_LINES` (150) lines, cut
+  where the talk pauses (`_scene_parts`), go to the bigger model with each
+  line's voice only where it is certain, else "man" / "woman" / "child"
+  (`_who_speaks`): a label shown is a label believed. 92 lines judged by
+  hand: 41 wrong before, 26 after the old check, 3 after this one. The small
+  model gets worse that way: when it answers, the old question is asked
+  (`_wrong_labels`).
+- `_ask_address()`: one request of its own after that check, with up to four
+  exchanges of each pair that talks most (`_talking_pairs`, at most 24, a
+  family counting three times): what each calls the other and themself,
+  kept in `story_context`. Asked before the speakers were right, a wife
+  called her husband "father". `_one_family_words()`: one family says either
+  ម៉ែ/ពុក or ម៉ាក់/ប៉ា.
+- Money and weight: `numbers.yuan()` / `_fix_money()` (yuan is យ័ន, never riel
+  or baht), 斤 is half a kilo. The built-in term hints (`_term_hints`) only
+  name words the video says: 厨神系统 had become the "billionaire system".
+Thoughts (#112; the user's model videos): `_scene_notes()` also returns the
+lines only thought, in the request it already makes (`_NOTES_VERSION` 2; notes
+cached before stay in use, their thoughts unknown) → `_mark_thoughts()` →
+`DubLine.thought` (`thought_src` "ai" | "user"; a mark by hand wins). The
+translator's tag says ", thinking"; `_place_lines` adds
+`THOUGHT_ECHO[thought_voice]` ("echo": once, 80 ms later at 0.28; "room": five
+short ones) and the next line does not wait for it.
+When the judges cannot run (no model, no onnxruntime) `_judge_voices` returns
+None and the speakers step works as before, as described from here on.
 Speaker vectors: CAM++ (`app/engines/speaker_embed.py`, ONNX, model id
 `speaker-campplus`, downloaded on first use), else speechbrain ECAPA, else
 numpy MFCC/F0 statistics; spherical k-means with silhouette-chosen k, then
@@ -668,13 +730,69 @@ the subtitle row, then the rest in parts on the frame grid (`_part_spans`,
 One subtitle = one segment (`Segment.subtitle`) = one line: `split_segments`
 does not cut it again at Deepgram's turns or pauses, and gives it the label
 heard longest in it. Recognised words stretched over silence are capped
-first (0.8 s + 0.3 s a character). A subtitle nobody was heard saying keeps
+first (`word_cap`: 0.8 s + 0.3 s a character), at the end where the only
+subtitle around that has the word is shown (`_side`); without one Deepgram's
+words keep their start, the first word of a Whisper segment its end.
+A subtitle nobody was heard saying keeps
 its on-screen time; a short one (≤ 4 characters) with no free time there
 joins the words it overlaps with "，" ("肖少，何必…"). A second
 read of a neighbouring subtitle (same sound, ≤ 0.3 s apart; 下注 / 下註) is
 dropped, and a leading dash is the numeral 一 when the speech has one there.
 Recognised words outside the subtitles that are only a particle (了吗呢吧嘛…)
 within 0.5 s of a subtitle are dropped (傻了吧 heard as 傻了罢了).
+Words on the wrong side of a pause (2026-12-24, #122): both recognisers put
+a sentence's first or last word seconds away from the rest, and the dub said
+"small." alone in a pause, 7 s before "Little Mimi's food".
+`audio_pipeline._mend_cut()`: faster-whisper hears the speech with the
+silence cut out and puts the times back; 1-3 words before a gap of more than
+1 s inside a segment go to the next word (112 of them in two dramas).
+`_pull_together()` does it for a subtitle's own first or last characters.
+`_astray()`: words too far away to be matched are left out when the subtitle
+has them and nobody else was heard saying them; one or two characters also
+when they are a stammer, a number written in digits or the rest of a word. A
+last character the reader lost over something bright completes the line
+(您现在很生 + 气). Nine dramas, about 21,000 lines: stray words 104 → 7, lines
+that start over 1 s early 208 → 80, over 1 s late 77 → 50.
+Subtitles that move (2026-12-24, #114): `_rows_over_time()` gives the
+subtitle row (height, size of the letters) for every stretch of the video,
+not one for all of it. A 63-minute tall compilation had its subtitles at
+91 % of the picture for 28 minutes, then at 80 %: only the later 989 were
+read, now 1,682. A 2-hour drama had 74 s of another drama in it, subtitles
+higher up, and 3 minutes of letters 1.6 times as big: 2,890 subtitles
+instead of 2,782, lines without one 178 → 112. Every `_SURVEY` (10) frames
+`_scan` reads the whole band, so another row is seen although only a strip
+is read; it is looked for in windows of `_ROW_WIN` (40 s) and takes over when
+it has `_ROW_KEEP` (12 s) of subtitles more than the old one, and only where
+the main row has no text (a second language below it is no change). Shorter
+stretches (under some 20 s) keep the recogniser's words. Parts the strip did
+not cover (`_missed_parts`) are read again, and `_both` joins the two
+readings: at one place the taller one, the other was cut by its strip.
+`SubEvent.part` = the number of such a stretch (0 = the usual row);
+`_unsaid_parts` leaves out one whose text is not what is said there, or that
+has less than half of it (a phone's chat, a page): 0.45 both ways. A video
+with one row gives the same list as before (275 of 275 and 110 of 110
+subtitles of a drama). `_once`: a subtitle drawn twice over itself in two
+sizes is one. `_Ocr.read_line`: letters far wider than tall (a clip of
+another shape stretched to this one) are read squeezed to a normal width
+(三昌后 0.77 → 三日后 0.98). `_same_picture()`: an unchanged picture is one
+that also changed nowhere much — four small letters over a still picture were
+missed. `_READ_VERSION` 2.
+Captions nobody says (#113): `SubEvent.off` / `.size` = where a one-line
+subtitle's lettering stands and how tall it is against the ten before and
+after it (`_lettering`); `.odd` = more than 0.2 letter heights off or not
+0.75-1.3 as tall (99 % of dialogue: within 0.03, 0.92-1.12; one or two
+characters alone: down to 0.6). Odd and under 0.4 of its words heard = a
+caption (`_captions`; not half of a subtitle that pops up enlarged, read
+again whole right after: `_read_again`); so is a text of 16 or more
+characters shown faster than 20 a second (a contract, a pop-up). The speech
+is matched without it, and where it would have become a line (heard wrong, or
+a voice under it) its segment is marked `Segment.caption` → `DubLine.skip`,
+`skip_src = "caption"`: crossed out in Lines, no voice, no subtitle, until
+"Put the line back". A line with the dialogue's own lettering always stays,
+heard or not (a child, a shout). The speakers step measures only the lines
+that are not left out (`_step_speakers` → `_find_speakers`); the AI's
+transcripts leave them out too, and `next_start()` gives their time to the
+line before.
 Fit order (2026-11-16): spoken up to `COMFORT_TEMPO` 1.4× faster (also the
 speed of translation budgets `max_chars()` and of lip-sync) → reworded more
 briefly, meaning kept → worded more tightly, every statement kept
@@ -691,6 +809,32 @@ line's text, so a changed speed-up redoes the dub from Translate (the full
 translations come back from the translation memory); "Dub whole video" on a
 finished project first applies changed settings, then runs what they
 invalidated.
+Clear voice, even pace, storyteller wording (2026-12-23, #111; the user's
+model is the Khmer story channel n-audio, whose voice is plain Piseth):
+- Pace: `_plan_pace` → `even_pace()` plans the speed of all voiced lines
+  before the second voicing. Lines that follow each other share their time
+  (the shortest-of-time run gets one speed, then its neighbours), a line may
+  start `_PACE_EARLY` (0.15 s) before or `_PACE_LATE` (0.30 s) after its own
+  time, and what is left glides by `_PACE_STEP` from line to line; never over
+  `max_tempo`. `_respeak_faster(pace=)` voices the speeds ≥ `_PACE_REVOICE`,
+  `_place_lines(pace=)` stretches only what is left, and sets the real
+  `status` ("late" over 0.4 s; "overlong" only when too long at the top speed).
+- Pauses: Edge's Khmer voices ignore a space, "។" and "៖", pause 0.2 s at a
+  comma and 0.95 s at ". ! ?" inside a line. `km_breaths()` puts a comma
+  between two clauses (`_BREATH_BEFORE` / `_BREATH_AFTER` letters; only in the
+  text sent to the voice), `audio_pipeline.tighten_pauses()` shortens the
+  silences to `_PAUSE_KEEP`, or `_PAUSE_TIGHT` in a line short of time.
+- Stress: `polish_voice()` compresses only hissy (cloned) voices — the 2:1
+  compressor took 2.7 dB of word stress from clean TTS. `clear_voice()` lifts
+  Sreymom's consonants and stress to the model's (`_VOICE_TOUCH`).
+- Wording: `DubOptions.wording` "story" (default) adds `_STORY_RULES`, for
+  Khmer also `_STORY_RULES_KM` with written → spoken pairs, and guides the
+  length at `GUIDE_TEMPO_STORY`; "plain" is the wording before. A project
+  translated before the option existed loads as "plain" (`from_json`), and
+  `_wording_version()` keeps the two apart in the translation memory and the
+  draft cache.
+- `voice_mode` "narrator": one voice for every line (Piseth); a voice typed
+  for a character still wins; pronouns stay the speaker's.
 `synthesize()` in audio_pipeline takes an optional `ref_text` for zero-shot
 cloning engines.
 
@@ -760,6 +904,15 @@ cloning engines.
   (Tibetan, Hebrew, Greek letters were inside Khmer number words). Translate
   keeps each line's `tts_key` (the fingerprint of the spoken words and
   voice): a re-run voices again only the lines whose words changed.
+- Voice files (`tts/raw_…`, `fast_…`) are named by `DubLine.clip`, a number
+  that stays with its line (2026-12-24, #123). Named by the line's index they
+  went to the neighbours when "Redo from here" on the speakers joined two
+  lines (`merge_fragments`): every line after that said the words of the line
+  before it. `_own_clips()` gives the numbers at the start of Synthesize. A
+  project an older version voiced is looked at once (`clips_checked`):
+  `_first_misplaced()` compares the length of each file with
+  `speech_seconds()` of its text; from the first line out of step on, all are
+  voiced again.
 - `app/engines/km_order.py` (2026-11-21) — Khmer word order for nouns (the
   noun first, then what describes it: ប្រធានថ្នាក់, not the Chinese order
   ថ្នាក់ប្រធាន for 班长). `rule(src_lang)` (the formula with Chinese or English
@@ -799,6 +952,10 @@ cloning engines.
   `_TIMEOUT_BLOCK_S`; an overloaded model (HTTP 503/529, "high demand") after
   one key's three tries is `model_problem = "busy"`: no key cooldown, skipped
   for `_BUSY_BLOCK_S` (5 min) when another model can answer.
+  Since 2026-12-24: `chat(..., wait_s=)` gives a long task (names, speakers,
+  address words) more than those 90 s; and one slow answer no longer skips a
+  model that answered in the last 10 minutes (`_hangs`): after one, 20-73
+  requests of a dub had gone to the small model.
   The dub sends AI batches `_AI_WORKERS` (3) at a time
   (`DubEngine._parallel`): translate, review, meaning check, shortening; a
   batch whose earlier lines are not translated yet sees them in the original.
@@ -855,8 +1012,8 @@ projects load unchanged).
 - `DubLine.full_text` (the whole translation, set by Translate; Fit restarts
   from it), `DubLine.review` ("recovered" | "low_confidence" | "maybe_prompt" |
   "foreign_script" | "glossary": shown ⚑ in Lines), `DubLine.skip` (left out by
-  the user: not translated, voiced or subtitled; the line keeps its index, so
-  the index-named tts files stay valid).
+  the user, or a caption nobody says, `skip_src`: not translated, voiced or
+  subtitled; the line keeps its index).
 - `DubOptions.subtitle_full = True` (subtitles show `full_text`; a typed line
   shows what was typed; `DubEngine.subtitle_text()`), `DubOptions.allow_cuts =
   False` (the condense pass may only tighten wording with every statement and
@@ -955,11 +1112,18 @@ def startup_report() -> dict  # {gpu: str|None, vram_gb, cuda: bool, disk_free_g
   warning highlight `#f8514966`), `DropArea` mixin (file drag&drop),
   `ProgressRow` (label+bar+cancel button).
 - `app/ui/tabs/` one file per tab, class names fixed:
-  `import_tab.ImportTab`, `dub_tab.DubTab`,
-  `recap_tab.RecapTab`,
+  `dub_tab.DubTab`,
   `overlay_tab.OverlayTab`, `dl_tab.DlTab`, `library_tab.LibraryTab`,
   `export_tab.ExportTab`, `publish_tab.PublishTab`, `settings_tab.SettingsTab`
-  (9 tabs). The Translate tab (SRT / narration -> TTS voice track -> mix ->
+  (7 tabs). The Recap tab was removed on 2026-12-20 too (the user's choice);
+  `recap_engine` stays for Drama MG's Recap mode and Export's "Add the
+  recap" (backup in Ai Tool\Backup\recap-tab-and-folds-2026-12-20). The
+  Dub tab's three sections (settings, task monitor, tables) can each be
+  hidden by the user (`_set_section`, `FoldStrip` bars); all show at start.
+  The Import tab was removed on 2026-12-20: Drama MG has
+  "Add videos…" (and takes dropped videos), Translate & Dub's "Recent" menu
+  has the recent videos (config `recent.files`); backup in
+  Ai Tool\Backup\ui-cleanup-2026-12-20. The Translate tab (SRT / narration -> TTS voice track -> mix ->
   export) was removed on 2026-11-19: the series work never used it (backup in
   Ai Tool\Backup\translate-tab-2026-11-19). The language list it held is
   `app/ui/langs.py`; the Recap tab shares its narration as `ctx.recap_rows`

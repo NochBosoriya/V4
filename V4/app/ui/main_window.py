@@ -30,12 +30,16 @@ log = get_logger("ui.main_window")
 
 # (tab key, tr key, english default, module name, class name) — order is fixed.
 _TAB_SPECS: list[tuple[str, str, str, str]] = [
-    ("tab.import", "Import", "app.ui.tabs.import_tab", "ImportTab"),
+    # the Import tab was removed on 2026-12-20 (#95): "Add videos…" is in
+    # Drama MG, the recent videos in Translate & Dub's "Recent" menu (backup:
+    # Ai Tool\Backup\ui-cleanup-2026-12-20)
     # the Translate tab (SRT / narration -> voice track) was removed on
     # 2026-11-19: nothing of the series work used it (backup: Ai Tool\Backup\
     # translate-tab-2026-11-19)
     ("tab.dub", "Translate && Dub", "app.ui.tabs.dub_tab", "DubTab"),
-    ("tab.recap", "Recap", "app.ui.tabs.recap_tab", "RecapTab"),
+    # the Recap tab was removed on 2026-12-20 (your choice): Drama MG's Recap
+    # mode and Export's "Add the recap" still use the recap engine (backup:
+    # Ai Tool\Backup\recap-tab-and-folds-2026-12-20)
     ("tab.overlay", "Overlay", "app.ui.tabs.overlay_tab", "OverlayTab"),
     ("tab.dl", "DL", "app.ui.tabs.dl_tab", "DlTab"),
     ("tab.library", "Drama MG", "app.ui.tabs.library_tab", "LibraryTab"),
@@ -480,6 +484,14 @@ class MainWindow(QMainWindow):
                     event.ignore()
                     return
                 break
+        for i in range(self.tabs.count()):
+            # edits not saved yet (the Dub tab saves a second after each one)
+            flush = getattr(self.page_at(i), "flush_edits", None)
+            if callable(flush):
+                try:
+                    flush()
+                except Exception:
+                    pass
         try:
             self._status_timer.stop()
             # stop yt-dlp too: its worker threads would otherwise keep the

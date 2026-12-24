@@ -834,3 +834,49 @@ class ReflowGrid(QObject):
         for p in range(pairs):
             g.setColumnStretch(p * 2 + 1, 1)
         self._cols = pairs
+
+
+# ---------------------------------------------------------------------------
+# the mouse wheel never changes a choice (20 Dec 2026)
+# ---------------------------------------------------------------------------
+class _NoWheelChange(QObject):
+    """Rolling the mouse wheel over a choice list (QComboBox), a number
+    box (spin box, time box) or a slider (24 Dec: opacity, size, the place in
+    a video) while scrolling a page changed it without the user meaning to
+    (Settings → Routing, the dubbing settings…). Now the wheel scrolls the
+    page under it; a choice changes only when the user opens its list and
+    picks, types, drags, uses its arrows or the keyboard. Scroll bars are
+    no sliders: they still turn with the wheel."""
+
+    def eventFilter(self, obj, ev):  # noqa: N802 (Qt override)
+        t = ev.type()
+        if t == QEvent.Type.Wheel:
+            if isinstance(obj, _NO_WHEEL):
+                ev.ignore()          # not taken: Qt hands it on to the page
+                return True
+        elif t == QEvent.Type.Polish:
+            # the wheel also gave these boxes the keyboard focus (WheelFocus)
+            # as it rolled past: only a click or Tab does now
+            if isinstance(obj, _NO_WHEEL) and \
+                    obj.focusPolicy() == Qt.FocusPolicy.WheelFocus:
+                obj.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        return False
+
+
+def _no_wheel_types():
+    from PySide6.QtWidgets import QAbstractSpinBox, QComboBox
+    return (QComboBox, QAbstractSpinBox, QSlider)
+
+
+_NO_WHEEL = _no_wheel_types()
+
+
+def install_no_wheel_change(app) -> QObject:
+    """Once, at start-up: for every choice list, number box and slider of
+    the app, dialogs included."""
+    f = getattr(app, "_rs_no_wheel", None)
+    if f is None:
+        f = _NoWheelChange(app)
+        app.installEventFilter(f)
+        app._rs_no_wheel = f
+    return f

@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -72,6 +73,10 @@ if TYPE_CHECKING:
     from app.ui.context import AppContext
 
 log = get_logger("ui.dub_tab")
+CHECK_KEY = "dub.check_stop"      # config: the "Stop to check" choice (#76)
+# videos opened lately (the list the Import tab had until 20 Dec, #95)
+RECENT_KEY = "recent.files"
+RECENT_MAX = 12
 
 WHISPER_SIZES = ["auto", "tiny", "base", "small", "medium", "large-v3"]
 VIDEO_FILTER = "Video (*.mp4 *.mkv *.mov *.avi *.webm *.flv *.ts *.m4v);;All files (*)"
@@ -295,10 +300,8 @@ DubRunPanel = RunPanel
 # why no AI answered (ai_engine.ai_failure_kind) when the fix is in Settings:
 # the paused task's panel gets an "Open Settings" button
 _FIX_IN_SETTINGS = FIX_IN_SETTINGS
-# below this tab height the dubbing settings fold away by themselves (they
-# take ~170 px; with them open under 640 px the Characters / Lines table
-# keeps fewer than 3 rows)
-SHORT_TAB_H = 640
+# the three sections (Dubbing settings, the task monitor, the tables) all
+# show when the app opens; only the user hides them (20 Dec)
 
 
 class DubTab(QWidget):
@@ -329,9 +332,15 @@ class DubTab(QWidget):
         b = QPushButton(tr("common.browse", "Browse…"))
         b.clicked.connect(self._on_browse)
         src_row.addWidget(b)
-        b = QPushButton(tr("dub.use_current", "Use current video"))
-        b.clicked.connect(self._on_use_current)
-        src_row.addWidget(b)
+        # "Use current video" + the Import tab's Recent files, in one menu (#95)
+        self.recent_btn = QPushButton(tr("dub.recent", "Recent"))
+        self.recent_btn.setToolTip(tr("dub.recent.tip", "The video open in the app now, and "
+                                                        "the videos opened here lately."))
+        self.recent_menu = QMenu(self.recent_btn)
+        self.recent_menu.setToolTipsVisible(True)
+        self.recent_menu.aboutToShow.connect(self._fill_recent_menu)
+        self.recent_btn.setMenu(self.recent_menu)
+        src_row.addWidget(self.recent_btn)
         self.folder_btn = QPushButton(tr("dub.open_folder", "Project folder"))
         self.folder_btn.clicked.connect(self._open_project_folder)
         src_row.addWidget(self.folder_btn)
@@ -385,13 +394,31 @@ class DubTab(QWidget):
                                 "pair")
         self.voice_mode.addItem(tr("dub.mode.clone", "Clone each character's voice"), "clone")
         self.voice_mode.addItem(tr("dub.mode.preset", "Preset voices"), "preset")
+        self.voice_mode.addItem(tr("dub.mode.narrator", "One storyteller voice (Khmer: Piseth)"),
+                                "narrator")
         self.voice_mode.setToolTip(tr(
-            "dub.mode.tip", "Male / female: every man speaks with the male voice and every "
-            "woman with the female voice, switching line by line."))
+            "dub.mode.tip2", "Male / female: every man speaks with the male voice and every "
+            "woman with the female voice, switching line by line. One storyteller voice: one "
+            "voice says every line, as story channels do."))
         self.vary_check = QCheckBox(tr("dub.vary", "Make characters sound different"))
+        # only "Male / female" uses it: Preset voices always keep characters
+        # apart, cloned voices are each character's own
+        self.voice_mode.currentIndexChanged.connect(
+            lambda _i: self.vary_check.setVisible(self.voice_mode.currentData() == "pair"))
         self.vary_check.setToolTip(tr(
             "dub.vary.tip", "Shift the pitch a little for each character of the same gender. "
             "Off = the plain Piseth / Sreymom voices."))
+        # lines said in the speaker's head (#112): as in the user's model
+        # videos the same voice with an echo
+        self.thought_combo = QComboBox()
+        self.thought_combo.addItem(tr("dub.thought.echo", "With an echo"), "echo")
+        self.thought_combo.addItem(tr("dub.thought.room", "Echo of a small room"), "room")
+        self.thought_combo.addItem(tr("dub.thought.off", "Like other lines"), "off")
+        self.thought_combo.setToolTip(tr(
+            "dub.thought.tip", "How lines sound that a character only thinks (nobody in the "
+            "scene hears them). The AI finds them while it reads the scene, with Best or "
+            "Balanced translation; they are marked 💭 in Lines, where a right-click marks or "
+            "unmarks a line."))
         self.bg_combo = QComboBox()
         self.bg_combo.addItem(tr("dub.bg.keep", "Keep music & effects"), "keep")
         self.bg_combo.addItem(tr("dub.bg.none", "Voices only (no background)"), "none")
@@ -414,9 +441,22 @@ class DubTab(QWidget):
         self.tempo_spin.setValue(de.DubOptions().max_tempo)
         self.tempo_spin.setSuffix("×")
         self.tempo_spin.setToolTip(tr(
-            "dub.tempo.tip2", "Lines are fitted at up to 1.4× speed; a longer one is first said "
-            "more briefly with the same meaning. Only what still does not fit is spoken "
-            "faster — just enough to end before the next line — up to this."))
+            "dub.tempo.tip4", "The fastest a line may be spoken. Lines that follow each other "
+            "share their time, so the voice keeps an even pace instead of rushing one line; "
+            "a line may start up to 0.3 s after its own time."))
+        # a line too long for its time: spoken faster (every word kept, the
+        # default since 19 Dec) or said more briefly by the AI first
+        self.long_combo = QComboBox()
+        self.long_combo.addItem(tr("dub.long.speed", "Speak faster — keep every word"), "speed")
+        self.long_combo.addItem(tr("dub.long.reword", "Say it more briefly first, then faster"),
+                                "reword")
+        self.long_combo.setToolTip(tr(
+            "dub.long.tip2", "A translated line longer than its time. Speak faster: the voice "
+            "speaks it and the lines around it a little faster, just enough to fit (up to Max "
+            "speed-up); no word is left out. Say it more briefly: the AI rewords it shorter "
+            "with the same meaning first, and only what still does not fit is spoken faster."))
+        self.long_combo.currentIndexChanged.connect(
+            lambda _i: self.cuts_check.setVisible(self.long_combo.currentData() == "reword"))
         self.cuts_check = QCheckBox(tr("dub.cuts", "Allow cutting words to keep lip-sync"))
         self.cuts_check.setChecked(de.DubOptions().allow_cuts)
         self.cuts_check.setToolTip(tr(
@@ -424,8 +464,11 @@ class DubTab(QWidget):
             "every sentence and question stays, and the voice speaks it faster or a "
             "little late. On: the AI may cut it down to its main point to stay in sync "
             "(details and whole sentences can be lost)."))
-        self.demucs_check = QCheckBox(tr("dub.demucs", "Separate voices from music (Demucs)"))
-        self.demucs_check.setChecked(True)
+        # only with "Say it more briefly first" (no rewording, nothing to cut)
+        self.cuts_check.setVisible(de.DubOptions().long_lines == "reword")
+        # no "Separate voices from music" box since 19 Dec: the Background
+        # choice decides (Keep music & effects = the voices are removed;
+        # when that fails the dub asks Try again / Keep the original voices)
         self.series_combo = QComboBox()
         self.series_combo.setEditable(True)
         self.series_combo.setToolTip(tr(
@@ -437,6 +480,16 @@ class DubTab(QWidget):
         self.tm_check.setToolTip(tr(
             "dub.tm.tip", "Lines translated before (or fixed by you) are reused "
                           "instead of asking the AI again."))
+        # how the translation is said (#111, 23 Dec): the storyteller wording
+        # the user asked for (model: the channel n-audio), or as before
+        self.wording_combo = QComboBox()
+        self.wording_combo.addItem(tr("dub.wording.story", "Storyteller — everyday words"),
+                                   "story")
+        self.wording_combo.addItem(tr("dub.wording.plain", "Standard"), "plain")
+        self.wording_combo.setToolTip(tr(
+            "dub.wording.tip", "How the translation is said. Storyteller: short, direct, lively "
+            "everyday speech, understood the first time it is heard, like the popular story "
+            "channels. Standard: the wording used before."))
         self.style_edit = QLineEdit()
         self.style_edit.setPlaceholderText(
             tr("dub.style.ph", "Optional style, e.g. 'casual, young people' or 'royal court drama'"))
@@ -450,9 +503,11 @@ class DubTab(QWidget):
             (lab("dub.whisper", "Whisper model:"), self.whisper_combo, 1),
             (lab("dub.speakers", "Characters:"), self.spk_spin, 1),
             (lab("dub.voices", "Voices:"), self.voice_mode, 1),
+            (lab("dub.thought", "Thoughts:"), self.thought_combo, 1),
             (lab("dub.quality", "Translation:"), self.quality_combo, 1),
+            (lab("dub.wording", "Wording:"), self.wording_combo, 1),
+            (lab("dub.long", "Long lines:"), self.long_combo, 1),
             (lab("dub.tempo", "Max speed-up:"), self.tempo_spin, 1),
-            (None, self.demucs_check, 1),
             (lab("dub.series", "Series:"), self.series_combo, 1),
             (None, self.tm_check, 1),
             (lab("dub.style", "Style:"), self.style_edit, 2),
@@ -475,21 +530,46 @@ class DubTab(QWidget):
         self.run_all_btn.setProperty("class", "accent")
         self.run_all_btn.clicked.connect(self._on_run_all)
         act.addWidget(self.run_all_btn)
-        self.run_step_btn = QPushButton(tr("dub.run_step", "Run selected task"))
-        self.run_step_btn.clicked.connect(self._on_run_selected)
-        act.addWidget(self.run_step_btn)
-        self.redo_btn = QPushButton(tr("dub.redo", "Redo from selected task"))
-        self.redo_btn.clicked.connect(self._on_redo_from)
-        act.addWidget(self.redo_btn)
-        self.save_btn = QPushButton(tr("dub.save", "Save edits"))
-        self.save_btn.clicked.connect(self._save_project)
-        act.addWidget(self.save_btn)
+        # "Run selected task" / "Redo from selected task" are on the task
+        # list's right-click menu (#80); edits are saved by themselves (#79)
+        # "Stop to check" (#76): the run stops after translation (and / or
+        # the names & glossary) for the user to check; it stays usable
+        # during a run — it is read when such a task ends
+        check_box = QWidget()
+        cl = QHBoxLayout(check_box)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(6)
+        cl.addWidget(QLabel(tr("dub.check", "Stop to check:")))
+        self.check_combo = QComboBox()
+        for data, key, text in (("", "dub.check.never", "Don't stop"),
+                                ("translate", "dub.check.translate", "After translation (task 6)"),
+                                ("glossary", "dub.check.glossary",
+                                 "After names & glossary (task 4)"),
+                                ("both", "dub.check.both", "After tasks 4 and 6")):
+            self.check_combo.addItem(tr(key, text), data)
+        self.check_combo.setToolTip(tr(
+            "dub.check.tip", "Stop the dub so you can check and edit before going on: after "
+            "translation, the lines (Lines tab); after names & glossary, the characters and "
+            "terms. Press Continue to go on. A term you change is put into the lines that use "
+            "it. You can change this while the dub is running."))
+        want = str((self.ctx.config.get(CHECK_KEY) if self.ctx.config else "") or "")
+        self.check_combo.setCurrentIndex(max(0, self.check_combo.findData(want)))
+        self.check_combo.currentIndexChanged.connect(self._on_check_stop_changed)
+        cl.addWidget(self.check_combo)
+        act.addWidget(check_box)
+        self._on_check_stop_changed(save=False)
         root.addWidget(act_box)
         # installs / sample imports: a plain progress row; the dub itself:
         # the run panel, which stays on screen when it ends
         self.progress_row = ProgressRow(tr("dub.working", "Dubbing"))
         self.progress_row.hide()
         root.addWidget(self.progress_row)
+        # edits in Lines / Characters / Glossary are saved a second later (#79)
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setSingleShot(True)
+        self._autosave_timer.setInterval(1000)
+        self._autosave_timer.timeout.connect(self._autosave)
+        self._edit_project = None
         self.run_panel = DubRunPanel()
         self.run_panel.continue_clicked.connect(self._on_continue)
         self.run_panel.cancel_clicked.connect(self._on_cancel_run)
@@ -498,7 +578,7 @@ class DubTab(QWidget):
         self.run_panel.show_clicked.connect(self._on_show_output)
         self.run_panel.change_clicked.connect(lambda: self._ask_output(force=True))
         self.run_panel.settings_clicked.connect(self._open_settings)
-        self.run_panel.alt_clicked.connect(self._on_keep_voices)
+        self.run_panel.alt_clicked.connect(self._on_alt_choice)
         self.run_panel.state_changed.connect(lambda _s: self._update_idle_hint())
         self._run_worker: FnWorker | None = None
         self._last_run: tuple | None = None       # (fn, args) to Continue
@@ -541,6 +621,9 @@ class DubTab(QWidget):
         self.live_pill = dw.LivePill(tr("dub.mon.live", "Real-time monitoring"),
                                      tr("dub.mon.idle", "Idle"))
         head.addWidget(self.live_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.mon_hide = self._hide_button("chevron_left")
+        self.mon_hide.clicked.connect(lambda: self._set_section("monitor", False))
+        head.addWidget(self.mon_hide, 0, Qt.AlignmentFlag.AlignVCenter)
         mon.addLayout(head)
         mon.addWidget(self.run_panel)
         self.idle_hint = QLabel("")
@@ -586,9 +669,8 @@ class DubTab(QWidget):
         # must not widen the monitor (it pushed its right edge out of view)
         self.need_detail.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         drow.addWidget(self.need_detail, 1)
-        self.fix_btn = QPushButton(tr("dub.fix", "Fix selected"))
-        self.fix_btn.clicked.connect(self._on_fix)
-        drow.addWidget(self.fix_btn, 0, Qt.AlignmentFlag.AlignTop)
+        # no "Fix selected" since 20 Dec: a row that can be fixed has its own
+        # Fix button (#81)
         rb.addLayout(drow)
         mon.addWidget(self.ready_body)
         self._check_rows: list[dw.CheckRow] = []
@@ -649,15 +731,46 @@ class DubTab(QWidget):
         self.tabs.addTab(self._build_lines(), tr("dub.tab.lines", "Lines"))
         self.tabs.addTab(self._build_glossary(), tr("dub.tab.glossary", "Glossary && context"))
         self.tabs.addTab(self._build_output(), tr("dub.tab.output", "Output"))
+        self.side_hide = self._hide_button("chevron_right")
+        self.side_hide.clicked.connect(lambda: self._set_section("side", False))
+        self.tabs.setCornerWidget(self.side_hide, Qt.Corner.TopRightCorner)
         sv.addWidget(self.tabs)
+        # a hidden section folds to a thin bar with its name; a click on it
+        # shows the section again. One hidden: an upright bar, the other
+        # section takes the width; both hidden: two lying bars at the top
+        mon_name = tr("dub.mon.title", "Task Tracking & Problem Detection")
+        side_name = tr("dub.side.title", "Characters, lines & glossary")
+        self.mon_strip = dw.FoldStrip(mon_name, "pulse", "chevron_right")
+        self.side_strip = dw.FoldStrip(side_name, "list", "chevron_left")
+        self.mon_bar = dw.FoldStrip(mon_name, "pulse", "chevron_down")
+        self.side_bar = dw.FoldStrip(side_name, "list", "chevron_down")
+        for st, sec in ((self.mon_strip, "monitor"), (self.side_strip, "side"),
+                        (self.mon_bar, "monitor"), (self.side_bar, "side")):
+            st.setToolTip(tr("dub.section.show", "Show this section again"))
+            st.clicked.connect(lambda _s=sec: self._set_section(_s, True))
+        self.mon_bar.set_vertical(False)
+        self.side_bar.set_vertical(False)
+        split.addWidget(self.mon_strip)
+        split.addWidget(self.side_strip)
         split.addWidget(self.side)
         # equal halves: the tables' side used to need 735 px (the Glossary
         # page's one-row buttons), which left the task panel 333 px at a
         # 1100 px window — its error buttons ran off the edge
-        split.setStretchFactor(0, 1)
-        split.setStretchFactor(1, 1)
-        split.setSizes([700, 700])
-        root.addWidget(split, 1)
+        for i, f in enumerate((1, 0, 0, 1)):
+            split.setStretchFactor(i, f)
+        split.setSizes([700, 0, 0, 700])
+        self.split = split
+        self._split_sizes: list[int] = []
+        self._open = {"monitor": True, "side": True}
+        body = QWidget()
+        bl = QVBoxLayout(body)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(8)
+        bl.addWidget(split, 1)
+        bl.addWidget(self.mon_bar)
+        bl.addWidget(self.side_bar)
+        bl.addStretch(0)                     # the room left when both are hidden
+        root.addWidget(body, 1)
 
         self.status_label = dw.AutoHideLabel("")
         self.status_label.setStyleSheet("color: #8b949e;")
@@ -665,15 +778,15 @@ class DubTab(QWidget):
         self.status_label.hide()
         root.addWidget(self.status_label)
 
+        # right-click a task: Run this task / Redo from here (#80)
+        self.task_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.task_tree.customContextMenuRequested.connect(self._task_menu)
         self._poll = QTimer(self)
         self._poll.setInterval(600)
         self._poll.timeout.connect(self._refresh_tasks)
         self._fill_series_combo()
-        opened = self.ctx.config.get("ui.dub.settings_open", True) if self.ctx.config else True
-        self._settings_auto_folded = False       # folded for a run: opened again after it
-        self._short_folded = False               # folded for a short window: opened when taller
-        self._was_short = False
-        self._set_options_open(opened is not False)
+        self._set_options_open(True)             # all three sections show at start
+        self._layout_sections()
         self._set_ready_open(False)
         self._render_hw()
         self._refresh_tasks()
@@ -708,7 +821,10 @@ class DubTab(QWidget):
             tr("dub.c.reftext", "Sample transcript")])
         hh = self.char_table.horizontalHeader()
         hh.setSectionResizeMode(C_REFTEXT, QHeaderView.ResizeMode.Stretch)
-        for c, wdt in ((C_ID, 44), (C_NAME, 140), (C_GENDER, 92), (C_LINES, 50),
+        # rows tall enough for the lists in them: letters lost their tails
+        # ("Boy", most Khmer words)
+        self.char_table.verticalHeader().setDefaultSectionSize(38)
+        for c, wdt in ((C_ID, 44), (C_NAME, 140), (C_GENDER, 110), (C_LINES, 50),
                        (C_TALK, 60), (C_ENGINE, 110), (C_VOICE, 170),
                        (C_PITCH, 60), (C_SAMPLE, 270)):
             self.char_table.setColumnWidth(c, wdt)
@@ -728,8 +844,10 @@ class DubTab(QWidget):
         w = QWidget()
         v = QVBoxLayout(w)
         top = QHBoxLayout()
-        self.problems_check = QCheckBox(tr("dub.only_problems2",
-                                           "Only lines to check (timing, ⚑, shortened)"))
+        self.problems_check = QCheckBox(tr("dub.only_problems4", "Only lines to check"))
+        self.problems_check.setToolTip(tr(
+            "dub.only_problems4.tip", "Lines whose timing does not fit, that are marked ⚑, whose "
+            "voice is unclear, or that say less than their whole translation."))
         self.problems_check.toggled.connect(self._fill_lines)
         top.addWidget(self.problems_check)
         top.addStretch(1)
@@ -769,10 +887,10 @@ class DubTab(QWidget):
         # _TEXT_MIN each, the table scrolls sideways (_fit_line_columns)
         self.line_table.installEventFilter(self)
         v.addWidget(self.line_table, 1)
-        hint = QLabel(tr("dub.l.voice_hint",
+        hint = QLabel(tr("dub.l.voice_hint2",
                          "Voice: blue = voiced with the other gender than its character; "
-                         "yellow = sounds like the other gender — check it. Right-click "
-                         "selected lines to set Male / Female."))
+                         "yellow = unclear voice, listen and check it; 💭 = said in the head "
+                         "(echo). Right-click selected lines to change it."))
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #8b949e;")
         v.addWidget(hint)
@@ -808,22 +926,24 @@ class DubTab(QWidget):
             t.resizeRowsToContents()        # the rows' heights for the new widths
 
     def _voice_options(self, i: int) -> list[tuple[str, str]]:
-        """The Voice choices of line i: like its character (♂/♀), Male, Female."""
+        """The Voice choices of line i: like its character (♂/♀), Male, Female.
+        The sign stands first: at the end the narrow column cut it off."""
         p = self.project
         ch = p.character(p.lines[i].speaker)
-        cg = ch.gender if ch else "F"
-        return [(tr("dub.l.voice.char", "Like character") + (" ♂" if cg == "M" else " ♀"), ""),
-                (tr("dub.male", "Male") + " ♂", "M"),
-                (tr("dub.female", "Female") + " ♀", "F")]
+        cg = ch.voice_side() if ch else "F"
+        return [(("♂ " if cg == "M" else "♀ ") + tr("dub.l.voice.char", "Like character"), ""),
+                ("♂ " + tr("dub.male", "Male"), "M"),
+                ("♀ " + tr("dub.female", "Female"), "F")]
 
     def _voice_item(self, i: int) -> QTableWidgetItem:
         """Line i's Voice cell: the chosen voice, why (tooltip), and its
         tint — blue: voiced with the other gender than its character;
-        yellow: sounds like the other gender, to check."""
+        yellow: the voice is unclear (or, in an older project, sounds like
+        the other gender), to check. 💭: said in the head."""
         p = self.project
         ln = p.lines[i]
         ch = p.character(ln.speaker)
-        cg = ch.gender if ch else "F"
+        cg = ch.voice_side() if ch else "F"
         opts = self._voice_options(i)
         text = next((t for t, d in opts if d == ln.gender), opts[0][0])
         tip = tr("dub.l.voice.tip", "Voice gender of this line")
@@ -836,10 +956,18 @@ class DubTab(QWidget):
             tip += "\n" + tr("dub.l.auto_switched",
                              "Switched automatically: this character mixes two voices.")
             tint = _SWITCHED_COLOR
-        elif (not ln.gender and ln.voice_gender and ln.voice_gender != cg
+        elif (not ln.voice_ev and not ln.gender and ln.voice_gender and ln.voice_gender != cg
               and ln.voice_conf >= 0.6):
             tip += "\n" + tr("dub.l.check", "Sounds like the other gender — check it.")
             tint = _UNSURE_COLOR
+        if de._voice_unclear(ln):
+            tip += "\n" + tr("dub.l.unclear", "The voice is unclear (very short, a shout or a "
+                             "noise): listen, and right-click to set it.")
+            tint = _UNSURE_COLOR
+        if ln.thought:
+            text = "💭 " + text
+            tip += "\n" + tr("dub.l.thought", "💭 Said in the speaker's head: spoken with an echo "
+                             "(Dubbing settings → Thoughts).")
         it = QTableWidgetItem(text)
         it.setToolTip(tip)
         it.setData(LOOK_ROLE, tint)
@@ -923,6 +1051,13 @@ class DubTab(QWidget):
                 menu.addAction(tr("dub.l.set_char", "Voice: like the character") + n): ""}
         lines = self.project.lines
         menu.addSeparator()
+        aloud = [i for i in rows if not lines[i].thought]
+        inner = [i for i in rows if lines[i].thought]
+        think_act = (menu.addAction(tr("dub.l.set_thought", "💭 Said in the head: with the echo") + n)
+                     if aloud else None)
+        aloud_act = (menu.addAction(tr("dub.l.set_aloud", "Said aloud: no echo") + n)
+                     if inner else None)
+        menu.addSeparator()
         flagged = [i for i in rows if lines[i].review]
         checked_act = (menu.addAction(tr("dub.l.checked", "Checked: remove ⚑") + n)
                        if flagged else None)
@@ -935,14 +1070,31 @@ class DubTab(QWidget):
         chosen = menu.exec(self.line_table.viewport().mapToGlobal(pos))
         if chosen in acts:
             self._set_line_gender(rows, acts[chosen])
+        elif chosen is not None and chosen in (think_act, aloud_act):
+            self._set_line_thought(aloud if chosen is think_act else inner, chosen is think_act)
         elif chosen is not None and chosen is checked_act:
             for i in flagged:
                 lines[i].review = ""
             self._fill_lines()
+            self._edited()
         elif chosen is not None and chosen is skip_act:
             self._set_line_skip(live, True)
         elif chosen is not None and chosen is back_act:
             self._set_line_skip(gone, False)
+
+    def _set_line_thought(self, rows: list[int], on: bool) -> None:
+        """Mark lines as said in the speaker's head (an echo on their voice)
+        or aloud, by hand: the AI does not change them any more. Nothing is
+        voiced again, the lines are only placed anew."""
+        p = self.project
+        if p is None or not rows:
+            return
+        for i in rows:
+            p.lines[i].thought, p.lines[i].thought_src = on, "user"
+        p.invalidate_from("synthesize")
+        QTimer.singleShot(0, lambda r=list(rows): self._refresh_line_rows(r))
+        self._refresh_tasks()
+        self._edited()
 
     def _set_line_skip(self, rows: list[int], skip: bool) -> None:
         """Leave lines out of the dub and subtitles (a sentence the
@@ -951,7 +1103,7 @@ class DubTab(QWidget):
         p = self.project
         for i in rows:
             ln = p.lines[i]
-            ln.skip = skip
+            ln.skip, ln.skip_src = skip, ""
             ln.review = ""
             if skip:
                 ln.text, ln.full_text, ln.text_src, ln.tts_key = "", "", "", ""
@@ -961,6 +1113,7 @@ class DubTab(QWidget):
         p.invalidate_from("synthesize" if skip else "translate")
         self._fill_lines()
         self._refresh_tasks()
+        self._edited()
 
     def _build_glossary(self) -> QWidget:
         w = QWidget()
@@ -993,13 +1146,6 @@ class DubTab(QWidget):
         b = QPushButton(tr("dub.g.del", "Remove selected"))
         b.clicked.connect(self._on_gloss_del)
         row.addWidget(b)
-        self.save_series_btn = QPushButton(tr("dub.g.save_series", "Save cast && glossary to series"))
-        self.save_series_btn.setToolTip(tr(
-            "dub.g.save_series.tip",
-            "Named characters (voice sample + voice fingerprint) and these terms are "
-            "remembered for the next episodes. Also happens automatically on export."))
-        self.save_series_btn.clicked.connect(self._on_save_series)
-        row.addWidget(self.save_series_btn)
         v.addWidget(holder)
         note = QLabel(tr("dub.g.rerun", "After editing, run the Translate task again."))
         note.setStyleSheet("color: #8b949e;")
@@ -1052,18 +1198,9 @@ class DubTab(QWidget):
         holder = QWidget()
         holder.setLayout(out_row)
         f.addRow(tr("dub.output", "Output file:"), holder)
-        bh = QWidget()
-        btns = FlowLayout(bh, spacing=6)          # they wrap on a narrow panel
-        self.play_out_btn = QPushButton(tr("dub.play_out", "Play dubbed video"))
-        self.play_out_btn.clicked.connect(self._on_play_output)
-        btns.addWidget(self.play_out_btn)
-        self.show_out_btn = QPushButton(tr("dub.show_out", "Show in folder"))
-        self.show_out_btn.clicked.connect(self._on_show_output)
-        btns.addWidget(self.show_out_btn)
-        self.srt_btn = QPushButton(tr("dub.export_srt", "Export .srt only"))
-        self.srt_btn.clicked.connect(self._on_export_srt)
-        btns.addWidget(self.srt_btn)
-        f.addRow("", bh)
+        # "Play dubbed video" / "Show in folder" are on the progress panel
+        # once the video exists, and the export writes the .srt beside it:
+        # this section's own copies of them were removed on 19 Dec
         self.out_info = QLabel("")
         self.out_info.setWordWrap(True)
         self.out_info.setStyleSheet("color: #8b949e;")
@@ -1099,58 +1236,66 @@ class DubTab(QWidget):
     def _set_enabled(self) -> None:
         has = self.project is not None
         idle = not self._busy
-        for wdg in (self.run_all_btn, self.run_step_btn, self.redo_btn,
-                    self.save_btn, self.merge_btn, self.srt_btn,
-                    self.save_series_btn):
+        for wdg in (self.run_all_btn, self.merge_btn):
             wdg.setEnabled(has and idle)
         self.tabs.setEnabled(idle)
         self.folder_btn.setEnabled(has)
         for wdg in (self.tgt_combo, self.src_combo, self.whisper_combo,
                     self.spk_spin, self.voice_mode, self.quality_combo,
-                    self.tempo_spin, self.demucs_check, self.style_edit,
+                    self.wording_combo, self.tempo_spin, self.long_combo, self.style_edit,
                     self.series_combo, self.tm_check, self.bg_combo, self.vary_check,
-                    self.cuts_check):
+                    self.cuts_check, self.thought_combo):
             wdg.setEnabled(idle)
         self.live_pill.set_live(self._busy)
 
-    def resizeEvent(self, ev):  # noqa: N802 (Qt override)
-        """A short window (the 1100x700 minimum with the console open: the
-        tab is ~525 px high) left the Characters / Lines table no room for
-        a single row: below SHORT_TAB_H the settings fold away by
-        themselves, and open again when the window is tall enough."""
-        super().resizeEvent(ev)
-        if not hasattr(self, "_was_short"):       # still being built
-            return
-        short = self.height() < SHORT_TAB_H
-        if short == self._was_short:
-            return
-        self._was_short = short
-        if short:
-            # isHidden, not isVisible: the first resize comes before the tab
-            # is on screen, when every child counts as not visible
-            if not self.opt_box.isHidden() and not self._busy:
-                self._set_options_open(False)
-                self._short_folded = True
-        elif self._short_folded:
-            self._short_folded = False
-            if not self._busy:
-                self._set_options_open(True)
-
     def _set_options_open(self, on: bool, save: bool = False) -> None:
-        """Fold the dubbing settings away (more room for the monitor).
-        `save`: the user did it — remembered, and a fold made for a run is
-        no longer undone when the run ends."""
+        """Show or hide the dubbing settings (only the user does it; `save`
+        is kept for older callers and does nothing now)."""
         self.opt_box.setVisible(bool(on))
         self.opt_chev.setIcon(QIcon(dw.icon_pixmap("chevron_down" if on else "chevron_right",
                                                    dw.GREY, 16)))
-        if save:
-            self._settings_auto_folded = False
-            self._short_folded = False           # the user's choice wins over the height
-            if self.ctx.config is not None:
-                try:
-                    self.ctx.config.set("ui.dub.settings_open", bool(on))
-                except Exception:
-                    log.debug("could not remember the settings fold", exc_info=True)
+
+    # -- the two panels: hide / show (20 Dec) -------------------------------
+    def _hide_button(self, arrow: str) -> QToolButton:
+        b = QToolButton()
+        b.setAutoRaise(True)
+        b.setIcon(QIcon(dw.icon_pixmap(arrow, dw.GREY, 18)))
+        b.setIconSize(QSize(18, 18))
+        b.setToolTip(tr("dub.section.hide", "Hide this section"))
+        return b
+
+    def show_section(self, which: str) -> None:
+        """Show "monitor" (the task panel) or "side" (the tables) if hidden."""
+        if not self._open.get(which, True):
+            self._set_section(which, True)
+
+    def _set_section(self, which: str, on: bool) -> None:
+        if self._open.get(which) == on:
+            return
+        if self._open["monitor"] and self._open["side"]:
+            self._split_sizes = self.split.sizes()     # the user's halves, for later
+        self._open[which] = on
+        self._layout_sections()
+
+    def _layout_sections(self) -> None:
+        """Every mix of hidden panels: both open — side by side as the user
+        left them; one hidden — an upright bar, the other takes the width;
+        both hidden — two lying bars under the settings."""
+        mon, side = self._open["monitor"], self._open["side"]
+        both_hidden = not mon and not side
+        self.split.setVisible(not both_hidden)
+        self.mon_bar.setVisible(both_hidden)
+        self.side_bar.setVisible(both_hidden)
+        self.monitor.setVisible(mon)
+        self.side.setVisible(side)
+        self.mon_strip.setVisible(not mon and side)
+        self.side_strip.setVisible(mon and not side)
+        if mon and side:
+            sizes = self._split_sizes
+            if not sizes or sizes[0] <= 0 or sizes[3] <= 0:
+                half = max(1, (self.split.width() - 8) // 2)
+                sizes = [half, 0, 0, half]
+            self.split.setSizes(sizes)
 
     def _update_idle_hint(self) -> None:
         """What the monitor says when no run is on its panel."""
@@ -1214,14 +1359,14 @@ class DubTab(QWidget):
         self._check_rows = []
         for k, c in enumerate(self._checks):
             row = dw.CheckRow(c.id)
-            fixable = bool(c.pip or c.download)
-            tip = c.detail + ("" if c.ok else f"\n\n{tr('dub.howfix', 'How to fix')}: {c.fix}"
-                              + (f"\n({tr('dub.dblclick', 'double-click or press Fix selected')})"
-                                 if fixable else ""))
+            fixable = not c.ok and bool(c.pip or c.download or (c.id == "ai" and c.required))
+            tip = c.detail + ("" if c.ok else f"\n\n{tr('dub.howfix', 'How to fix')}: {c.fix}")
             row.set("ok" if c.ok else "bad" if c.required else "warn", self._check_label(c),
-                    tr_text(c.detail.split("\n")[0]), tip)
+                    tr_text(c.detail.split("\n")[0]), tip,
+                    fix=tr("dub.fix.row", "Fix") if fixable else "")
             row.clicked.connect(self._select_check)
             row.double_clicked.connect(self._fix_check)
+            row.fix_clicked.connect(self._fix_check)
             self.check_grid.addWidget(row, k // 2, k % 2)
             self._check_rows.append(row)
         blockers = sum(1 for c in self._checks if not c.ok and c.required)
@@ -1311,15 +1456,13 @@ class DubTab(QWidget):
         c = self._selected_check()
         if c is None:
             self.need_detail.setText("")
-            self.fix_btn.setEnabled(False)
             return
         text = tr_text(c.detail) if c.ok else f"{tr_text(c.detail)}\n→ {c.fix}"
         if not c.ok and (c.pip or c.download):
-            text += "\n" + tr("dub.fix_hint", "Press “Fix selected” to install it.")
+            text += "\n" + tr("dub.fix_hint2", "Press Fix on its row to install it.")
         # paths may break after \ and / (a zero-width space there)
         self.need_detail.setText(text.replace("\\", "\\​").replace("/", "/​"))
         self.need_detail.setToolTip(text)
-        self.fix_btn.setEnabled(not c.ok)
 
     def _selected_check(self) -> de.Check | None:
         return next((c for c in self._checks if c.id == self._sel_check), None)
@@ -1365,7 +1508,57 @@ class DubTab(QWidget):
             self._open_video(v)
         else:
             QMessageBox.information(self, tr("dub.title", "Full Dub"),
-                                    tr("dub.no_current", "No video is open yet — use Browse or the Import tab."))
+                                    tr("dub.no_current2", "No video is open yet — use Browse, "
+                                                          "or open one from Drama MG."))
+
+    # -- recent videos ------------------------------------------------------
+    def _recent(self) -> list[str]:
+        try:
+            val = self.ctx.config.get(RECENT_KEY, [])
+        except Exception:
+            return []
+        vids = tuple(e for e in (".mp4", ".mkv", ".mov", ".webm", ".avi", ".ts", ".flv"))
+        return [str(p) for p in val if str(p).lower().endswith(vids)] \
+            if isinstance(val, list) else []
+
+    def _set_recent(self, items: list[str]) -> None:
+        try:
+            self.ctx.config.set(RECENT_KEY, items[:RECENT_MAX])
+        except Exception:
+            log.debug("could not save the recent list", exc_info=True)
+
+    def _push_recent(self, path: str) -> None:
+        self._set_recent([path] + [p for p in self._recent() if p != path])
+
+    def _fill_recent_menu(self) -> None:
+        m = self.recent_menu
+        m.clear()
+        cur = self.ctx.current_video or ""
+        if cur and os.path.isfile(cur):
+            a = m.addAction(tr("dub.recent.current", "Video open now: {name}")
+                            .replace("{name}", os.path.basename(cur)))
+            a.setToolTip(cur)
+            a.triggered.connect(self._on_use_current)
+            m.addSeparator()
+        items = self._recent()
+        if not items:
+            a = m.addAction(tr("dub.recent.none", "No videos opened yet"))
+            a.setEnabled(False)
+            return
+        for p in items:
+            a = m.addAction(os.path.basename(p))
+            a.setToolTip(p)
+            a.triggered.connect(lambda _=False, p=p: self._open_recent(p))
+        m.addSeparator()
+        m.addAction(tr("dub.recent.clear", "Clear the list"), lambda: self._set_recent([]))
+
+    def _open_recent(self, path: str) -> None:
+        if not os.path.isfile(path):
+            self._set_recent([p for p in self._recent() if p != path])
+            QMessageBox.information(self, tr("dub.title", "Full Dub"), tr(
+                "dub.recent.gone", "That file is no longer there — it was taken off the list."))
+            return
+        self._open_video(path)
 
     def _open_video(self, path: str) -> None:
         if self._busy:
@@ -1374,6 +1567,7 @@ class DubTab(QWidget):
                 tr("dub.busy_open", "A dub is running. Wait for it to finish, or press "
                                     "Cancel on the progress panel, then open the other video."))
             return
+        self.flush_edits()                 # the last edits of the video open now
         try:
             self.project = self._project_for(path)
         except Exception as exc:
@@ -1394,6 +1588,7 @@ class DubTab(QWidget):
             except Exception:
                 log.debug("could not save the interrupted state", exc_info=True)
         self.src_edit.setText(path)
+        self._push_recent(path)
         self._fill_series_combo()
         if not self.project.options.series:
             self.project.options.series = self._library_series(path)
@@ -1460,23 +1655,21 @@ class DubTab(QWidget):
             self.series_combo.addItem(n)
         self.series_combo.setCurrentText(cur)
 
-    def _on_save_series(self) -> None:
+    def _save_series_quietly(self) -> None:
+        """The cast and glossary go to the series memory by themselves when
+        the dub's video is made; a name or term changed after that is saved
+        to the series right away (there was a button for it until 19 Dec)."""
         p = self.project
-        if p is None:
+        if p is None or self._busy or not p.options.series.strip() \
+                or not (p.output and os.path.isfile(p.output)):
             return
-        self._sync_options()
-        if not p.options.series:
-            QMessageBox.information(self, tr("dub.title", "Full Dub"),
-                                    tr("dub.series.need", "Choose or type a series name first."))
-            return
-        self._pull_glossary()
         try:
-            msg = self.engine.save_to_series(p, manual=True)
-            p.save()
-        except Exception as exc:
-            QMessageBox.warning(self, tr("err.title", "Error"), str(exc))
+            msg = self.engine.save_to_series(p)
+        except Exception as exc:  # noqa: BLE001 - the next export saves it again
+            log.warning("could not update the series memory: %s", exc)
             return
-        self.status_label.setText(tr("dub.series.saved", "Saved") + f": {msg}")
+        if msg:
+            self.status_label.setText(tr("dub.series.saved", "Saved") + f": {msg}")
 
     def _apply_options(self, o: de.DubOptions) -> None:
         def sel(combo: QComboBox, data) -> None:
@@ -1488,9 +1681,10 @@ class DubTab(QWidget):
         self.whisper_combo.setCurrentText(o.whisper_size)
         self.spk_spin.setValue(int(o.num_speakers))
         sel(self.voice_mode, o.voice_mode)
+        sel(self.thought_combo, o.thought_voice)
         sel(self.quality_combo, o.quality)
         self.tempo_spin.setValue(float(o.max_tempo))
-        self.demucs_check.setChecked(bool(o.use_demucs))
+        sel(self.wording_combo, o.wording)
         self.style_edit.setText(o.style)
         self.music_spin.setValue(float(o.music_gain_db))
         self.voice_spin.setValue(float(o.voice_gain_db))
@@ -1498,6 +1692,8 @@ class DubTab(QWidget):
         self.burn_check.setChecked(bool(o.burn_subtitles))
         self.subfull_check.setChecked(bool(o.subtitle_full))
         self.cuts_check.setChecked(bool(o.allow_cuts))
+        sel(self.long_combo, o.long_lines)
+        self.cuts_check.setVisible(o.long_lines == "reword")
         self.out_edit.setText(o.output_path)
         self.series_combo.setCurrentText(o.series)
         self.tm_check.setChecked(bool(o.use_tm))
@@ -1510,13 +1706,17 @@ class DubTab(QWidget):
             target_lang=self.tgt_combo.currentData() or "km",
             source_lang=self.src_combo.currentData() or "",
             whisper_size=self.whisper_combo.currentText(),
-            use_demucs=self.demucs_check.isChecked(),
+            # a project made before 19 Dec keeps its own choice (no redo)
+            use_demucs=(self.project.options.use_demucs
+                        if self.project is not None else True),
             num_speakers=self.spk_spin.value(),
             voice_mode=self.voice_mode.currentData() or "pair",
+            thought_voice=self.thought_combo.currentData() or "echo",
             vary_pitch=self.vary_check.isChecked(),
             background=self.bg_combo.currentData() or "keep",
             quality=self.quality_combo.currentData() or "high",
             style=self.style_edit.text().strip(),
+            wording=self.wording_combo.currentData() or "story",
             max_tempo=self.tempo_spin.value(),
             music_gain_db=self.music_spin.value(),
             voice_gain_db=self.voice_spin.value(),
@@ -1524,6 +1724,7 @@ class DubTab(QWidget):
             burn_subtitles=self.burn_check.isChecked(),
             subtitle_full=self.subfull_check.isChecked(),
             allow_cuts=self.cuts_check.isChecked(),
+            long_lines=self.long_combo.currentData() or "speed",
             output_path=self.out_edit.text().strip(),
             series=self.series_combo.currentText().strip(),
             use_tm=self.tm_check.isChecked(),
@@ -1546,15 +1747,18 @@ class DubTab(QWidget):
             p.invalidate_from("speakers")
         elif new.target_lang != old.target_lang:
             p.invalidate_from("glossary")
-        elif (new.quality, new.style, new.use_tm) != (old.quality, old.style, old.use_tm):
+        elif (new.quality, new.style, new.use_tm, new.wording) != (
+                old.quality, old.style, old.use_tm, old.wording):
             p.invalidate_from("translate")
-        elif (new.max_tempo, new.allow_cuts) != (old.max_tempo, old.allow_cuts):
+        elif (new.max_tempo, new.allow_cuts, new.long_lines) != (
+                old.max_tempo, old.allow_cuts, old.long_lines):
             # from Translate, not Fit: lines Fit had reworded or cut at the
             # old speed get their whole translation back first (translation
             # memory and the caches make that quick and free)
             p.invalidate_from("translate")
-        elif (new.voice_mode, new.vary_pitch) != (old.voice_mode, old.vary_pitch):
-            p.invalidate_from("synthesize")
+        elif (new.voice_mode, new.vary_pitch, new.thought_voice) != (
+                old.voice_mode, old.vary_pitch, old.thought_voice):
+            p.invalidate_from("synthesize")   # (an echo alone voices nothing again)
         elif (new.music_gain_db, new.voice_gain_db, new.background) != \
                 (old.music_gain_db, old.voice_gain_db, old.background):
             p.invalidate_from("mix")
@@ -1564,17 +1768,6 @@ class DubTab(QWidget):
                 old.subtitle_style, old.subtitle_full):
             p.invalidate_from("export")
         p.options = new
-
-    def _save_project(self) -> None:
-        if self.project is None:
-            return
-        self._sync_options()
-        try:
-            self.project.save()
-            self.status_label.setText(tr("dub.saved", "Project saved") + f": {self.project.path}")
-        except Exception as exc:
-            QMessageBox.warning(self, tr("err.title", "Error"), str(exc))
-        self._refresh_tasks()
 
     def _open_project_folder(self) -> None:
         if self.project is not None:
@@ -1745,11 +1938,6 @@ class DubTab(QWidget):
         self._sync_options()
         self.project.save()
         self._busy = True
-        if self.opt_box.isVisible():
-            # the settings cannot change during a run: their room goes to
-            # the monitor until it ends
-            self._set_options_open(False)
-            self._settings_auto_folded = True
         self._set_enabled()
         self._last_run = (fn, args)
         self._todo_at_start = {s for s in de.STEP_IDS if not self.project.step_done(s)}
@@ -1790,8 +1978,9 @@ class DubTab(QWidget):
                 self._remake_video()
                 return
             self._show_saved_state()
-            self.status_label.setText(tr("dub.all_done", "Everything is already done. "
-                                         "Use “Redo from selected task” to make it again."))
+            self.status_label.setText(tr("dub.all_done2", "Everything is already done. To make "
+                                         "it again, right-click a task and choose “Redo from "
+                                         "here”."))
             return
         if not self._confirm_blockers():
             return
@@ -1830,6 +2019,91 @@ class DubTab(QWidget):
             return
         self.project.invalidate_from(step)
         self._begin(self.engine.run_all, self.project)
+
+    # -- stop to check (#76) -------------------------------------------------
+    def _on_check_stop_changed(self, *_a, save: bool = True) -> None:
+        want = self.check_combo.currentData() or ""
+        self.engine.check_stops = ({"glossary", "translate"} if want == "both"
+                                   else {want} if want else set())
+        if save and self.ctx.config is not None:
+            try:
+                self.ctx.config.set(CHECK_KEY, want)
+            except Exception:
+                log.debug("could not remember the stop-to-check choice", exc_info=True)
+
+    def _show_check_stop(self) -> bool:
+        """The run stopped for the user to check (DubProject.check_wait):
+        say what to check, open where it is, Continue goes on. False when
+        it is not waiting."""
+        p = self.project
+        if p is None or not p.check_wait or p.next_step() is None:
+            return False
+        self.show_section("monitor")                     # the panel says what to check
+        self.show_section("side")                        # where it is checked
+        if p.check_wait == "translate":
+            title = tr("dub.run.check_tr", "Translated — check the lines and terms")
+            detail = tr("dub.run.check_tr_next", "Lines, Characters and Glossary can be "
+                        "edited now; your edits are saved by themselves. A term you change "
+                        "is put into the lines that use it. Press Continue to time and voice "
+                        "the dub.")
+            self.tabs.setCurrentIndex(1)                 # Lines
+            if any(self._to_check(ln) for ln in p.lines):
+                self.problems_check.setChecked(True)     # the lines to check first
+        else:
+            title = tr("dub.run.check_gl", "Names and glossary ready — check them")
+            detail = tr("dub.run.check_gl_next", "Check the characters' names and genders "
+                        "and the glossary; your edits are saved by themselves. Press Continue "
+                        "to translate.")
+            self.tabs.setCurrentIndex(2 if p.glossary else 0)   # Glossary / Characters
+        self.run_panel.set_partial("", "", title=title, detail=detail, change=False)
+        self.run_panel.set_fraction(de.overall_progress(p))
+        return True
+
+    # -- the task list's menu (#80) -------------------------------------------
+    def _task_menu(self, pos) -> None:
+        item = self.task_tree.itemAt(pos)
+        if item is None or self.project is None or self._busy:
+            return
+        self.task_tree.setCurrentItem(item)
+        step = self._selected_step()
+        if not step:
+            return
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(self)
+        i = de.STEP_IDS.index(step)
+        run_act = menu.addAction(tr("dub.task.run", "Run this task"))
+        run_act.setEnabled(all(self.project.step_done(s) for s in de.STEP_IDS[:i]))
+        redo_act = menu.addAction(tr("dub.task.redo", "Redo from here"))
+        redo_act.setEnabled(self.project.step_status(step) != "pending"
+                            or any(self.project.step_status(s) != "pending"
+                                   for s in de.STEP_IDS[i:]))
+        chosen = menu.exec(self.task_tree.viewport().mapToGlobal(pos))
+        if chosen is run_act:
+            self._on_run_selected()
+        elif chosen is redo_act:
+            self._on_redo_from()
+
+    # -- automatic saving (#79) -------------------------------------------------
+    def _edited(self) -> None:
+        """An edit in Lines / Characters / Glossary: saved a second later."""
+        if self.project is not None:
+            self._edit_project = self.project
+            self._autosave_timer.start()
+
+    def _autosave(self) -> None:
+        p, self._edit_project = self._edit_project, None
+        if p is None or (self._busy and p is self.project):
+            return                       # a running dub saves its project itself
+        try:
+            p.save()
+        except Exception:
+            log.warning("could not save the edits", exc_info=True)
+
+    def flush_edits(self) -> None:
+        """Save edits not saved yet (another video opens, the app closes)."""
+        if self._autosave_timer.isActive():
+            self._autosave_timer.stop()
+            self._autosave()
 
     def _on_continue(self) -> None:
         """Continue after an error / a stop: the same run again — finished
@@ -1916,12 +2190,6 @@ class DubTab(QWidget):
         self._busy = False
         self._run_worker = None
         _keep_awake(False)
-        if self._settings_auto_folded:
-            self._settings_auto_folded = False
-            if self._was_short:                  # still a short window: stay folded
-                self._short_folded = True
-            else:
-                self._set_options_open(True)
         self._set_enabled()
         self._fill_all()
         self._update_idle_hint()
@@ -1933,6 +2201,8 @@ class DubTab(QWidget):
         self._run_ended()
         p = self.project
         if p is None:
+            return
+        if self._show_check_stop():
             return
         if p.next_step() is None and p.output:
             self._show_saved_state()
@@ -1975,37 +2245,63 @@ class DubTab(QWidget):
         tip = en if not km or km == en else f"{en}\n\n{km}"
         kind = self._failed_ai_kind()        # set: no AI could answer (a pause)
         self.run_panel.set_error(self._where(), msg, tip,
-                                 settings=kind in _FIX_IN_SETTINGS, paused=bool(kind),
-                                 **self._separation_choices())
+                                 **self._fail_choices(settings=kind in _FIX_IN_SETTINGS,
+                                                      paused=bool(kind)))
 
-    def _separation_choices(self) -> dict:
-        """Removing the original voices failed (Prepare stopped): the error
-        panel offers Try again and Keep the original voices."""
+    def _failed_why(self) -> str:
+        """What kind of failure stopped the dub ("separation", "bad_sound",
+        "disk_full"; "" = another)."""
         p = self.project
-        if (p is None or p.step_status("prepare") != "failed"
-                or p.steps["prepare"].get("why") != "separation"):
-            return {}
-        # no Change… here: four buttons pushed Cancel and the message's end
-        # out of the Khmer panel (the save place is not what went wrong)
-        return {"change": False,
-                "action": tr("dub.run.try_again", "Try again"),
-                "alt": tr("dub.run.keep_voices", "Keep the original voices"),
-                "hint": tr("dub.run.sep_hint", "Try again removes the original voices once "
-                           "more. Keep the original voices makes the dub with them left under "
-                           "the new voices. Cancel stops here.")}
+        if p is None:
+            return ""
+        failed = next((s for s in de.STEP_IDS if p.step_status(s) == "failed"), None)
+        return str(p.steps[failed].get("why") or "") if failed else ""
 
-    def _on_keep_voices(self) -> None:
-        """Removing the original voices failed: make the dub with them left
-        under the new voices (Try again, or Redo from Prepare later, tries
-        removing them again)."""
+    def _fail_choices(self, settings: bool = False, paused: bool = False) -> dict:
+        """The error panel's buttons for the failure: Try again / Keep the
+        original voices when removing them failed; Check again / Go on anyway
+        when the original's sound is a beep; Open Settings (the projects
+        folder) when the disk is full."""
+        out = {"settings": settings, "paused": paused}
+        why = self._failed_why()
+        # no Change… for these: four buttons pushed Cancel and the message's
+        # end out of the Khmer panel (the save place is not what went wrong)
+        if why == "separation":
+            out.update(change=False,
+                       action=tr("dub.run.try_again", "Try again"),
+                       alt=tr("dub.run.keep_voices", "Keep the original voices"),
+                       hint=tr("dub.run.sep_hint", "Try again removes the original voices "
+                               "once more. Keep the original voices makes the dub with them "
+                               "left under the new voices. Cancel stops here."))
+        elif why == "bad_sound":
+            out.update(change=False,
+                       action=tr("dub.run.check_again", "Check again"),
+                       alt=tr("dub.run.go_on", "Go on anyway"),
+                       hint=tr("dub.run.bad_sound_hint", "Check again looks at the video's "
+                               "sound once more (after you download it again). Go on anyway "
+                               "makes the dub with the beep muted. Cancel stops here."))
+        elif why == "disk_full":
+            out.update(change=False, settings=True,
+                       hint=tr("dub.run.disk_hint", "Everything finished so far is saved. "
+                               "Continue goes on from this task once there is room; Cancel "
+                               "stops here."))
+        return out
+
+    def _on_alt_choice(self) -> None:
+        """The error panel's second way on: Keep the original voices, or Go
+        on anyway (a beep in the original's sound)."""
         p = self.project
         if p is None or self._busy:
             return
-        p.keep_voices = True
+        why = self._failed_why()
+        field = {"separation": "keep_voices", "bad_sound": "accept_bad_sound"}.get(why)
+        if not field:
+            return
+        setattr(p, field, True)
         p.save()
         self._on_continue()
         if not self._busy:          # did not start (e.g. the save-to question was cancelled)
-            p.keep_voices = False
+            setattr(p, field, False)
             p.save()
 
     def _on_task_cancelled(self) -> None:
@@ -2073,10 +2369,12 @@ class DubTab(QWidget):
                        or (AI_ADVICE.get(kind, AI_ADVICE[""])[1] if kind else "")
                        or tr_text(note) or note)
             self.run_panel.set_error(self._where(), msg, note if msg != note else "",
-                                     settings=kind in _FIX_IN_SETTINGS, paused=bool(kind),
-                                     **self._separation_choices())
+                                     **self._fail_choices(settings=kind in _FIX_IN_SETTINGS,
+                                                          paused=bool(kind)))
             self.run_panel.set_fraction(de.overall_progress(p))
             self.run_panel.set_path(tr("dub.run.save_to", "Save to") + f": {self._planned_output()}")
+            return
+        if self._show_check_stop():
             return
         stopped = next((s for s in de.STEP_IDS
                         if p.steps[s].get("note") in ("cancelled", "interrupted")), None)
@@ -2318,7 +2616,11 @@ class DubTab(QWidget):
                 g = QComboBox()
                 g.addItem(tr("dub.male", "Male"), "M")
                 g.addItem(tr("dub.female", "Female"), "F")
-                g.setCurrentIndex(0 if ch.gender == "M" else 1)
+                g.addItem(tr("dub.boy", "Boy"), "B")
+                g.setItemData(2, tr("dub.boy.tip", "A boy whose voice has not broken: the woman's "
+                                                   "voice speaks him, with a boy's words."),
+                              Qt.ItemDataRole.ToolTipRole)
+                g.setCurrentIndex(1 if ch.gender != "M" else 2 if ch.voice_as == "F" else 0)
                 g.currentIndexChanged.connect(
                     lambda _i, cid=ch.id, cb=g: self._set_char_gender(cid, cb.currentData()))
                 unsure = (ch.gender_source == "voice" and ch.gender_conf < de.GENDER_SURE)
@@ -2389,7 +2691,7 @@ class DubTab(QWidget):
                 return
             only = self.problems_check.isChecked()
             shown = [i for i, ln in enumerate(p.lines)
-                     if not only or ln.status in _FIT_COLOR or ln.review or self._shortened(ln)]
+                     if not only or self._to_check(ln)]
             t.setRowCount(len(shown))
             for r, i in enumerate(shown):
                 self._set_line_row(r, i)
@@ -2449,12 +2751,16 @@ class DubTab(QWidget):
         if ln.review:
             tip.append(self._review_text(ln.review))
         if ln.skip:
-            # left out by the user: struck through, not dubbed
+            # left out: struck through, not dubbed
             f = src.font()
             f.setStrikeOut(True)
             src.setFont(f)
-            tip.append(tr("dub.l.skipped", "Left out: nobody says this "
-                                           "(right-click → Put the line back)"))
+            if ln.skip_src == "caption":
+                tip.append(tr("dub.l.caption", "Left out: a caption or sign on the screen that nobody "
+                                               "says (right-click → Put the line back)"))
+            else:
+                tip.append(tr("dub.l.skipped", "Left out: nobody says this "
+                                               "(right-click → Put the line back)"))
         if tip:
             src.setToolTip("\n".join(tip))
         t.setItem(r, L_SRC, src)
@@ -2470,6 +2776,12 @@ class DubTab(QWidget):
         play = _ro("")
         play.setToolTip(tr("dub.l.preview", "Hear this line in the character's dub voice"))
         t.setItem(r, L_PLAY, play)
+
+    def _to_check(self, ln) -> bool:
+        """A line a person should look at: its timing, a ⚑, words left out,
+        or a voice the judges could not tell."""
+        return bool(ln.status in _FIT_COLOR or ln.review or self._shortened(ln)
+                    or de._voice_unclear(ln))
 
     @staticmethod
     def _shortened(ln) -> bool:
@@ -2564,13 +2876,17 @@ class DubTab(QWidget):
             # rebuild after the emitting combo box has finished its signal
             QTimer.singleShot(0, self._fill_chars)
         self._refresh_tasks()
+        self._edited()
 
     def _set_char_gender(self, cid: str, gender: str) -> None:
+        # "B": a boy — a boy's words in the woman's voice
         p = self.project
         ch = p.character(cid) if p else None
-        if ch is None or self._filling or ch.gender == gender:
+        new = ("M", "F") if gender == "B" else (gender, "")
+        if ch is None or self._filling or (ch.gender, ch.voice_as) == new:
             return
-        ch.gender, ch.gender_source, ch.gender_conf = gender, "user", 1.0
+        ch.gender, ch.voice_as = new
+        ch.gender_source, ch.gender_conf = "user", 1.0
         # lines switched to the other gender were relative to the old guess;
         # voicing decides them again against the new gender
         ch.gender_recheck = True
@@ -2579,6 +2895,7 @@ class DubTab(QWidget):
                 ln.gender, ln.gender_src, ln.tts_key = "", "", ""
         p.invalidate_from("synthesize")    # only lines whose voice changes are redone
         QTimer.singleShot(0, self._fill_all)
+        self._edited()
 
     def _set_line_gender(self, rows: list[int], gender: str) -> None:
         """Voice these lines as male / female ("" = like their character)."""
@@ -2597,6 +2914,7 @@ class DubTab(QWidget):
             # only their rows: the whole table took minutes on a long dub
             QTimer.singleShot(0, lambda r=list(rows): self._refresh_line_rows(r))
             self._refresh_tasks()
+            self._edited()
 
     def _on_char_cell(self, r: int, c: int) -> None:
         if self._filling or self.project is None:
@@ -2614,6 +2932,7 @@ class DubTab(QWidget):
             self._set_char(cid_item.text(), attr, text)
             if attr == "name":
                 self._fill_lines()
+                self._save_series_quietly()
 
     def _on_merge_chars(self) -> None:
         p = self.project
@@ -2624,6 +2943,12 @@ class DubTab(QWidget):
             return
         ids = [self.char_table.item(r, C_ID).text() for r in rows]
         keep, drop = ids[0], set(ids[1:])
+        kept = p.character(keep)
+        if kept is not None and any(ln.voice_ev for ln in p.lines) and any(
+                c.voice_side() != kept.voice_side() for c in p.characters if c.id in drop):
+            # a man's and a woman's lines under one name: each goes by its
+            # own voice again when they are spoken
+            kept.gender_recheck = True
         for ln in p.lines:
             if ln.speaker in drop:
                 ln.speaker = keep
@@ -2631,19 +2956,25 @@ class DubTab(QWidget):
         p.recount()
         p.invalidate_from("voices")
         self._fill_all()
+        self._edited()
 
     def _set_line_speaker(self, i: int, cid: str) -> None:
         p = self.project
         if p is None or self._filling or not cid:
             return
         ln = p.lines[i]
+        # picked by hand: the AI's speaker check leaves it when Names is redone
+        ln.voice_sure = True
         if ln.speaker != cid:
             ln.speaker, ln.tts_key = cid, ""
+            if ln.gender_src == "voice":     # was relative to the old character
+                ln.gender, ln.gender_src = "", ""
             p.recount()
             p.invalidate_from("synthesize")
             # its row shows the new speaker (and "Like character ♂/♀" for them)
             QTimer.singleShot(0, lambda: self._refresh_line_rows([i]))
             self._refresh_tasks()
+            self._edited()
 
     def _on_line_cell(self, r: int, c: int) -> None:
         p = self.project
@@ -2662,7 +2993,7 @@ class DubTab(QWidget):
         # kept when the translation is redone; an emptied line goes back to the AI
         ln.text_src = "user" if text else ""
         if text:
-            ln.skip = False          # typing a line in puts it back
+            ln.skip, ln.skip_src = False, ""      # typing a line in puts it back
             if ln.review == "foreign_script":
                 ln.review = ""       # the user wrote it: theirs to judge
         if text and p.options.use_tm:
@@ -2686,6 +3017,7 @@ class DubTab(QWidget):
         finally:
             self._filling = False
         self._refresh_tasks()
+        self._edited()
 
     def _on_line_dclick(self, r: int, c: int) -> None:
         num = self.line_table.item(r, L_NUM)
@@ -2706,6 +3038,7 @@ class DubTab(QWidget):
     def _on_context_changed(self) -> None:
         if not self._filling and self.project is not None:
             self.project.story_context = self.context_edit.toPlainText().strip()
+            self._edited()
 
     def _pull_glossary(self) -> None:
         p = self.project
@@ -2726,6 +3059,8 @@ class DubTab(QWidget):
     def _on_gloss_cell(self, _r: int, _c: int) -> None:
         if not self._filling:
             self._pull_glossary()
+            self._save_series_quietly()
+            self._edited()
 
     def _on_gloss_add(self) -> None:
         r = self.gloss_table.rowCount()
@@ -2742,6 +3077,8 @@ class DubTab(QWidget):
         for r in sorted({i.row() for i in self.gloss_table.selectedIndexes()}, reverse=True):
             self.gloss_table.removeRow(r)
         self._pull_glossary()
+        self._save_series_quietly()
+        self._edited()
 
     # ======================================================================
     # samples, previews, output
@@ -2798,7 +3135,7 @@ class DubTab(QWidget):
 
     def _speak(self, ch: de.Character, text: str, out: str, ln=None) -> None:
         self._sync_options()
-        w = FnWorker(self.engine.synth_text, self.project, ch, text, out, ln=ln)
+        w = FnWorker(self.engine.speak_line, self.project, ch, text, out, ln=ln)
         w.finished_ok.connect(lambda path: self._play(path))
         self._start(w)
 
@@ -2842,19 +3179,6 @@ class DubTab(QWidget):
         folder = os.path.dirname(path) if path else ""
         if folder and os.path.isdir(folder):
             QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
-
-    def _on_export_srt(self) -> None:
-        p = self.project
-        if p is None or not any(l.text.strip() for l in p.lines):
-            QMessageBox.information(self, tr("dub.title", "Full Dub"),
-                                    tr("dub.no_translation_all", "Translate the lines first."))
-            return
-        start = os.path.splitext(self._output_path())[0] + f".{p.options.target_lang}.srt"
-        path, _ = QFileDialog.getSaveFileName(self, tr("dub.save_srt", "Save subtitles"),
-                                              start, "SubRip (*.srt)")
-        if path:
-            self.engine.write_srt(p, path)
-            self.status_label.setText(tr("dub.srt_saved", "Subtitles saved") + f": {path}")
 
 
 def _is_number(s: str) -> bool:

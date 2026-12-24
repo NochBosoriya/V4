@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Callable
 
 from app.core.ai_engine import ai_failure_kind, ai_unavailable
-from app.core.errors import AppError, CancelledError
+from app.core.errors import AppError, CancelledError, disk_full_error, is_disk_full
 from app.core.logger import LOG_BUS, get_logger
 from app.core.paths import project_file
 
@@ -52,6 +52,13 @@ class AutoOptions:
     # dub: only the tasks that need no AI key (audio, transcription,
     # speakers) — no AI key yet; translated and dubbed by a later run
     transcribe_only: bool = False
+    # recap: videos whose original voices stay in the background (removing
+    # them failed and the user chose "Keep the original voices"; a dub
+    # keeps that choice in its project instead)
+    keep_voices_for: list = field(default_factory=list)
+    # dub: translate every episode, then stop for the user to check the
+    # lines and terms in Translate & Dub (#78); Continue voices them all
+    stop_to_check: bool = False
 
 
 @dataclass
@@ -59,12 +66,13 @@ class EpisodeResult:
     episode_id: int
     title: str
     video: str
-    status: str = "pending"           # pending | running | done | failed | skipped
+    status: str = "pending"           # pending | running | done | failed | skipped | check
     outputs: list[str] = field(default_factory=list)
     message: str = ""
     seconds: float = 0.0
     ai: str = ""                      # failed because no AI answered: why (no_key, budget…)
     message_km: str = ""              # the failure in Khmer, when the engine gave one
+    why: str = ""                     # the failure's kind: separation, bad_sound, disk_full
 
 
 def _check_cancel(cancel: threading.Event | None) -> None:
@@ -128,6 +136,8 @@ class AutoPipeline:
         _check_cancel(cancel)
         mo = MontageOptions.from_dict(dict(self.config.get("montage.last") or {}))
         mo.vcodec = opts.vcodec or mo.vcodec
+        if os.path.abspath(video) in {os.path.abspath(v) for v in opts.keep_voices_for}:
+            mo.remove_voices = False
         if not _fresh(base, opts):
             res = assemble_recap(video, project.rows, base, mo, self.config,
                                  progress=_sub(progress, 0.5, 0.85, "Assemble: "),
@@ -170,6 +180,29 @@ class AutoPipeline:
             (l.full_text or l.text) for l in p.lines[:80])   # whole, not timing-shortened
         return p.output or base, p.srt_path, context
 
+    def _translate_to_check(self, video: str, opts: AutoOptions, base: str, progress,
+                            cancel):
+        """"Translate every episode, then stop" (#78): the dub runs up to
+        its translation and waits there (DubProject.check_wait) — once; on
+        Continue the episode goes on (the stop is not made again). An
+        episode translated before but not voiced waits too."""
+        from app.engines.dub_engine import DubEngine
+        p = self._dub_project(video, opts, base)
+        if opts.overwrite:
+            p.invalidate_from("export")
+        if "translate" in p.checked or p.step_done("fit"):
+            return p                       # checked already: the dub goes on
+        if p.step_done("translate"):
+            p.checked.append("translate")
+            p.check_wait = "translate"
+            p.check_glossary = {g.source: g.target for g in p.glossary if g.source.strip()}
+            p.save()
+            return p
+        eng = DubEngine(self.ai, self.config)
+        eng.check_stops = {"translate"}
+        eng.run_all(p, progress=_sub(progress, 0.0, 1.0, "Dub: "), cancel=cancel)
+        return p
+
     def run_episode(self, ep: dict, opts: AutoOptions,
                     progress: ProgressFn | None = None,
                     cancel: threading.Event | None = None) -> EpisodeResult:
@@ -194,6 +227,21 @@ class AutoPipeline:
             r.status, r.seconds = "done", round(time.time() - t0, 1)
             r.message = f"transcribed: {len(p.lines)} lines, {len(p.characters)} speakers"
             return r
+        if opts.mode == "dub" and opts.stop_to_check:
+            p = self._translate_to_check(video, opts, base, progress, cancel)
+            if p is not None and p.check_wait:
+                if self.library is not None and ep.get("id"):
+                    try:
+                        self.library.set_status(int(ep["id"]), transcribed=True,
+                                                translated=True)
+                    except Exception as exc:
+                        log.warning("library status update failed: %s", exc)
+                r.status, r.seconds = "check", round(time.time() - t0, 1)
+                r.message = (f"translated: {len(p.lines)} lines — check them in "
+                             "Translate & Dub, then press Continue")
+                r.message_km = (f"បានបកប្រែ {len(p.lines)} ឃ្លា — សូមពិនិត្យក្នុង "
+                                "«បកប្រែ និងបញ្ចូលសំឡេង» រួចចុច «បន្ត»")
+                return r
         if opts.mode == "recap":
             made, srt, context = self._recap(video, opts, base, progress, cancel)
         else:
@@ -263,6 +311,19 @@ class AutoPipeline:
             log.warning("library status update failed: %s", exc)
 
     # -- many episodes ------------------------------------------------------
+    @staticmethod
+    def _work_folder(ep: dict, opts: AutoOptions) -> str:
+        """Where an episode's files go (for the full-disk message's drive):
+        the dub project in a dub, the save folder in a recap."""
+        video = ep.get("filepath", "")
+        try:
+            if opts.mode == "dub" and video:
+                from app.engines.dub_engine import DubProject
+                return DubProject.for_video(video).work_dir
+            return out_folder(video, opts) if video else ""
+        except Exception:
+            return ""
+
     def run(self, episodes: list[dict], opts: AutoOptions,
             progress: ProgressFn | None = None,
             cancel: threading.Event | None = None,
@@ -289,17 +350,34 @@ class AutoPipeline:
                 kind = str(getattr(exc, "ai_kind", "") or "")
                 if not kind and ai_unavailable(exc):
                     kind = ai_failure_kind(exc) or "other"
+                why = str(getattr(exc, "fail_kind", "") or "")
+                if why != "disk_full" and is_disk_full(exc):
+                    # a plain message once (which drive, what to do), not
+                    # "[Errno 28] …" for this and every later episode
+                    exc = disk_full_error(self._work_folder(ep, opts))
+                    msg, why = exc.en, "disk_full"
                 km = str(getattr(exc, "km", "") or "")
                 res = EpisodeResult(int(ep.get("id") or 0), str(ep.get("title") or ""),
                                     ep.get("filepath", ""), "failed", message=msg,
-                                    ai=kind, message_km=km if km != msg else "")
+                                    ai=kind, message_km=km if km != msg else "", why=why)
             results.append(res)
             if on_result is not None:
                 try:
                     on_result(res)
                 except Exception:
                     pass
-        done = sum(1 for r in results if r.status == "done")
+            if res.why == "disk_full":
+                # every later episode would fail the same way: stop here;
+                # Continue goes on with them once there is room
+                for later in episodes[i + 1:]:
+                    results.append(EpisodeResult(
+                        int(later.get("id") or 0), str(later.get("title") or ""),
+                        later.get("filepath", ""), "skipped",
+                        message="not started: the disk is full",
+                        message_km="មិនទាន់ចាប់ផ្ដើម៖ ថាសពេញ", why="disk_full"))
+                LOG_BUS.publish("[auto] the disk is full — stopped")
+                break
+        done = sum(1 for r in results if r.status in ("done", "check"))
         if progress:
             progress(1.0, f"{done}/{len(results)} episodes finished")
         return results

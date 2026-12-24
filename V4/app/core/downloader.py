@@ -603,6 +603,26 @@ def _uploader(info: dict) -> str:
     return str(info.get("uploader") or info.get("channel") or info.get("uploader_id") or "")
 
 
+def video_link(url: str) -> str:
+    """The link yt-dlp can read for a link copied from a feed: Douyin's
+    feed, search and profile pages open a video in a pop-up and keep its
+    number in ?modal_id= (douyin.com/jingxuan?modal_id=7716…: "Unsupported
+    URL" twice on 20 Dec) — yt-dlp only knows douyin.com/video/<number>.
+    Any other link is returned as it is."""
+    raw = (url or "").strip()
+    try:
+        parts = urlsplit(raw if "://" in raw else "https://" + raw)
+    except ValueError:
+        return raw
+    host = parts.netloc.lower().split(":")[0]
+    if (host == "douyin.com" or host.endswith(".douyin.com")) \
+            and not parts.path.startswith("/video/"):
+        for k, v in parse_qsl(parts.query):
+            if k in ("modal_id", "vid") and v.isdigit():
+                return f"https://www.douyin.com/video/{v}"
+    return raw
+
+
 def _scan_target(url: str) -> tuple[str, str, int]:
     """(link to scan, YouTube video id it points at, Bilibili part it points
     at). "watch?v=ID&list=…" scans the list and marks ID; a Bilibili part
@@ -675,6 +695,7 @@ def scan_url(url: str, cookies: str = "", progress=None,
             "(ចាប់ផ្ដើមដោយ https://)។")
     if "://" not in raw:
         raw = "https://" + raw
+    raw = video_link(raw)
     target, want_id, want_part = _scan_target(raw)
     _progress(progress, 0.05, "Reading the link")
     with yt_dlp.YoutubeDL(_scan_opts(cookies)) as ydl:
@@ -1353,7 +1374,17 @@ class DownloadQueue:
     def __init__(self, library: Library, out_dir: str | None = None):
         self.library = library
         self.out_dir = Path(out_dir) if out_dir else app_data_dir() / "downloads"
-        self.out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            if not out_dir:
+                raise
+            # the chosen folder is gone or refused (a USB drive, a protected
+            # folder): start with the default one instead of not at all
+            log.warning("download folder %s can't be used (%s); using the default",
+                        out_dir, exc)
+            self.out_dir = app_data_dir() / "downloads"
+            self.out_dir.mkdir(parents=True, exist_ok=True)
         self.items: dict[str, DownloadItem] = {}
         self._flags: dict[str, _ItemFlags] = {}
         self._lock = threading.RLock()
@@ -1409,7 +1440,7 @@ class DownloadQueue:
         default to the queue's current options; out_dir "" saves into
         <queue folder>/<series>."""
         item = DownloadItem(
-            id=uuid.uuid4().hex, url=url.strip(), title=title, series=series,
+            id=uuid.uuid4().hex, url=video_link(url), title=title, series=series,
             index=int(index or 0),
             quality=quality if quality in QUALITIES else self.quality,
             out_dir=out_dir or "",

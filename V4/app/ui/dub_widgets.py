@@ -151,6 +151,8 @@ def _glyph(p: QPainter, name: str, color: str) -> None:
         _poly(p, [(6, 9), (12, 15), (18, 9)])
     elif name == "chevron_right":
         _poly(p, [(9, 6), (15, 12), (9, 18)])
+    elif name == "chevron_left":
+        _poly(p, [(15, 6), (9, 12), (15, 18)])
     elif name == "dot":
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(c)
@@ -385,6 +387,7 @@ class CheckRow(QFrame):
 
     clicked = Signal(str)
     double_clicked = Signal(str)
+    fix_clicked = Signal(str)          # its own Fix button (#81)
 
     def __init__(self, cid: str, parent: QWidget | None = None):
         super().__init__(parent)
@@ -400,11 +403,19 @@ class CheckRow(QFrame):
         lay.addWidget(self.icon)
         lay.addWidget(self.name, 3)
         lay.addWidget(self.state, 2)
+        self.fix = QToolButton()
+        self.fix.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.fix.clicked.connect(lambda: self.fix_clicked.emit(self.cid))
+        self.fix.hide()
+        lay.addWidget(self.fix)
         self._color = GREY
         self.selected = False
         self._style()
 
-    def set(self, state: str, name: str, short: str, tip: str) -> None:
+    def set(self, state: str, name: str, short: str, tip: str, fix: str = "") -> None:
+        """`fix`: the text of the row's Fix button ("" = no button)."""
+        self.fix.setText(fix)
+        self.fix.setVisible(bool(fix))
         self._color = STATE_COLOR.get(state, GREY)
         self.icon.setPixmap(icon_pixmap(STATE_ICON.get(state, "dot"), self._color, 15))
         self.name.setText(name)
@@ -668,3 +679,99 @@ class TaskDelegate(QStyledItemDelegate):
 
 def _elide(font: QFont, text: str, width: int) -> str:
     return QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideRight, max(10, width))
+
+
+class FoldStrip(QWidget):
+    """A hidden section of the Dub tab, folded to a thin bar: its icon, its
+    name and an arrow; a click shows the section again. Upright beside the
+    section still open, or lying when every section next to it is hidden."""
+
+    clicked = Signal()
+    THICK = 40
+
+    def __init__(self, title: str, icon: str, arrow: str = "chevron_right",
+                 parent: QWidget | None = None):
+        super().__init__(parent)
+        self._title, self._icon, self._arrow = title, icon, arrow
+        self._vertical = True
+        self._hover = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.set_vertical(True)
+
+    def set_title(self, title: str) -> None:
+        self._title = title
+        self.updateGeometry()
+        self.update()
+
+    def set_vertical(self, on: bool, arrow: str | None = None) -> None:
+        self._vertical = bool(on)
+        if arrow:
+            self._arrow = arrow
+        if on:
+            self.setFixedWidth(self.THICK)
+            self.setMinimumHeight(0)
+            self.setMaximumHeight(16777215)
+            self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        else:
+            self.setFixedHeight(self.THICK)
+            self.setMinimumWidth(0)
+            self.setMaximumWidth(16777215)
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.updateGeometry()
+        self.update()
+
+    def sizeHint(self) -> QSize:  # noqa: N802 (Qt override)
+        n = self.fontMetrics().horizontalAdvance(self._title) + 80
+        return QSize(self.THICK, n) if self._vertical else QSize(n, self.THICK)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 (Qt override)
+        return QSize(self.THICK, 80) if self._vertical else QSize(120, self.THICK)
+
+    def event(self, ev):
+        from PySide6.QtCore import QEvent
+        if ev.type() in (QEvent.Type.HoverEnter, QEvent.Type.HoverLeave):
+            self._hover = ev.type() == QEvent.Type.HoverEnter
+            self.update()
+        return super().event(ev)
+
+    def mouseReleaseEvent(self, ev):  # noqa: N802 (Qt override)
+        if ev.button() == Qt.MouseButton.LeftButton and self.rect().contains(ev.position().toPoint()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(ev)
+
+    def paintEvent(self, _ev):  # noqa: N802 (Qt override)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        edge = QColor(BLUE)
+        edge.setAlphaF(0.85 if self._hover else 0.45)
+        p.setPen(QPen(edge, 1.3))
+        p.setBrush(QColor(TILE_BG if self._hover else CARD_BG))
+        p.drawRoundedRect(r, 10, 10)
+        t = self.THICK
+        p.drawPixmap(int((t - 20) / 2), int((t - 20) / 2), icon_pixmap(self._icon, BLUE, 20))
+        f = QFont(self.font())
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(QColor(theme.TEXT))
+        if self._vertical:
+            p.drawPixmap(int((t - 18) / 2), self.height() - t + 11,
+                         icon_pixmap(self._arrow, GREY, 18))
+            p.save()
+            fm = QFontMetrics(f)
+            # turned a quarter clockwise: the letters stand to the right of
+            # the base line, so it goes half their height left of the middle
+            p.translate(t / 2 - (fm.ascent() - fm.descent()) / 2, t + 6)
+            p.rotate(90)
+            room = self.height() - 2 * t - 12
+            p.drawText(0, 0, _elide(f, self._title, room))
+            p.restore()
+        else:
+            p.drawPixmap(self.width() - t + 11, int((t - 18) / 2),
+                         icon_pixmap(self._arrow, GREY, 18))
+            room = self.width() - 2 * t - 12
+            p.drawText(QRect(t + 4, 0, room, t),
+                       int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                       _elide(f, self._title, room))
+        p.end()

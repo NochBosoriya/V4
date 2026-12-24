@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QObject, QSize, Qt, Signal
+from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -197,16 +197,17 @@ class DlTab(QWidget):
         self.url_edit.setPlaceholderText(tr("dl.url.ph", "Paste a video, playlist or series link…"))
         self.url_edit.setClearButtonEnabled(True)
         self.url_edit.returnPressed.connect(self._scan_clicked)
+        # a link pasted into the box (Ctrl+V, right-click Paste) is read by
+        # itself (#88); Enter reads a typed one
+        self.url_edit.textEdited.connect(self._on_url_edited)
+        self._url_before = ""
         top.addWidget(self.url_edit, 1)
-        btn_paste = QPushButton(tr("dl.paste", "Paste"), self)
-        btn_paste.setToolTip(tr("dl.paste.tip", "Paste the link from the clipboard and scan it"))
-        btn_paste.clicked.connect(self._paste_clicked)
-        top.addWidget(btn_paste)
-        self.scan_btn = QPushButton(tr("dl.scan", "Scan"), self)
+        self.scan_btn = QPushButton(tr("dl.paste2", "Paste && scan"), self)
         self.scan_btn.setProperty("class", "accent")
-        self.scan_btn.setToolTip(tr("dl.scan.tip", "Read the link: one video, or every episode "
-                                                   "of a playlist / series"))
-        self.scan_btn.clicked.connect(self._scan_clicked)
+        self.scan_btn.setToolTip(tr(
+            "dl.paste2.tip", "Paste the link from the clipboard and read it: one video, or every "
+            "episode of a playlist / series. A link pasted into the box is read by itself."))
+        self.scan_btn.clicked.connect(self._paste_clicked)
         top.addWidget(self.scan_btn)
         btn_batch = QPushButton(tr("dl.add_batch", "Add batch..."), self)
         btn_batch.clicked.connect(self._batch_clicked)
@@ -329,10 +330,44 @@ class DlTab(QWidget):
     # scanning
     # ------------------------------------------------------------------
     def _paste_clicked(self) -> None:
-        text = QApplication.clipboard().text().strip()
+        from app.core.downloader import looks_like_url
+        clip = (QApplication.clipboard().text().strip().splitlines() or [""])[0].strip()
+        box = self.url_edit.text().strip()
+        # the copied link; when what is copied is no link (a sentence, a
+        # file name) the link already in the box is read — it used to be
+        # replaced by that text and "not a link" shown
+        text = clip if looks_like_url(clip) or not looks_like_url(box) else box
         if text:
             self.url_edit.setText(text.splitlines()[0].strip())
+            self._url_before = self.url_edit.text()
             self._scan_clicked()
+
+    @staticmethod
+    def _inserted(before: str, after: str) -> int:
+        """How many characters one edit put in: the text between what the
+        two have the same at the start and at the end (a paste over the
+        old link counts in full, though the length hardly changes)."""
+        n = min(len(before), len(after))
+        head = 0
+        while head < n and before[head] == after[head]:
+            head += 1
+        tail = 0
+        while tail < n - head and before[-1 - tail] == after[-1 - tail]:
+            tail += 1
+        return len(after) - head - tail
+
+    def _on_url_edited(self, text: str) -> None:
+        """A whole link pasted into the box (many characters put in at once,
+        and it is a link): read it — typing letter by letter is not. Pasting
+        over a link already there counts too (it used to need the text to
+        grow by 8 characters)."""
+        from app.core.downloader import looks_like_url
+        before, self._url_before = self._url_before, text
+        url = text.strip()
+        if self._inserted(before, text) >= 8 and looks_like_url(url) \
+                and url != self._last_scan_url:
+            QTimer.singleShot(150, lambda u=url: self.url_edit.text().strip() == u
+                              and self._scan(u))
 
     def _scan_clicked(self) -> None:
         url = self.url_edit.text().strip()
@@ -602,6 +637,21 @@ class DlTab(QWidget):
             self._marks[key] = mark
         self.card.set_marks(self._marks)
 
+    def _tell_library(self, item) -> None:
+        """A finished download is in the library now: Drama MG shows it at
+        once when it is open (it refreshes by itself when it is shown)."""
+        main = getattr(self.ctx, "main", None)
+        if main is None:
+            return
+        for i in range(main.tabs.count()):
+            page = main.page_at(i)            # only tabs already built
+            notify = getattr(page, "notify_download_done", None)
+            if callable(notify):
+                try:
+                    notify(item)
+                except Exception as exc:  # noqa: BLE001 - only the list is late
+                    log.warning("could not refresh Drama MG: %s", exc)
+
     def _on_item_changed(self, item) -> None:
         if item is None:
             return
@@ -609,6 +659,8 @@ class DlTab(QWidget):
         if not item_id or item_id in self._removed:
             return
         status = getattr(item, "status", "queued")
+        if status == "done":
+            self._tell_library(item)
         if status == "removed":
             self._set_mark(getattr(item, "url", ""), None)
             self._remove_row(item_id)
