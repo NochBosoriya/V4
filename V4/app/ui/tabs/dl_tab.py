@@ -301,6 +301,16 @@ class DlTab(QWidget):
         self.table.verticalHeader().setVisible(False)
         self.table.setIconSize(QSize(48, 28))
         ql.addWidget(self.table, 1)
+        # why the last failed download failed: the row only says "Error", its
+        # reason was a tooltip (Bilibili link pressed 12 times, 23-24 Dec)
+        self._reasons: dict[str, str] = {}
+        self.fail_label = QLabel("", queue_box)
+        self.fail_label.setTextFormat(Qt.PlainText)
+        self.fail_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.fail_label.setWordWrap(True)
+        self.fail_label.setStyleSheet("color: #f85149;")
+        self.fail_label.hide()
+        ql.addWidget(self.fail_label)
 
         split = QSplitter(Qt.Vertical, self)
         split.setChildrenCollapsible(False)
@@ -694,7 +704,9 @@ class DlTab(QWidget):
             self.table.setRowHeight(row, 34)
 
         title = getattr(item, "title", "") or getattr(item, "url", "")
-        error = getattr(item, "error", "")
+        why = _err_text(*(getattr(item, "why", None) or ("", "")))
+        error = why or getattr(item, "error", "")
+        self._show_reason(item_id, title, error if status == "error" else "")
         self._filepaths[item_id] = getattr(item, "filepath", "") or self._filepaths.get(item_id, "")
 
         title_item = self.table.item(row, COL_TITLE)
@@ -736,7 +748,19 @@ class DlTab(QWidget):
         if isinstance(actions, _RowActions):
             actions.set_status(status)
 
+    def _show_reason(self, item_id: str, title: str = "", why: str = "") -> None:
+        """Say under the list why the last failed download failed; gone when
+        it is tried again or taken off the list."""
+        self._reasons.pop(item_id, None)
+        if why:
+            name = title if len(title) <= 60 else title[:59] + "…"
+            self._reasons[item_id] = f"{name}: {why}"
+        text = next(reversed(self._reasons.values()), "")
+        self.fail_label.setText(text)
+        self.fail_label.setVisible(bool(text))
+
     def _remove_row(self, item_id: str) -> None:
+        self._show_reason(item_id)
         self._removed.add(item_id)
         self._cancelling.discard(item_id)
         self._filepaths.pop(item_id, None)

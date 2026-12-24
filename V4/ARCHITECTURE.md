@@ -663,7 +663,16 @@ hand, 2,840 lines, and the 142 hardest lines of seven more: 99.65 % and 119):
 - `merge_fragments` never joins a man's and a woman's line; joined pieces add
   their `voice_ev`.
 Names, speakers, address words (2026-12-24, tested on real scenes):
-- `_step_glossary()` sends the whole story (`_STORY_LETTERS`) to the bigger
+- `_step_glossary()` runs in stages: `_ask_names()` (story, names, terms) →
+  speaker check → the lines' voices → `_ask_address()`. After each,
+  `_names_got()` keeps how far it came in `DubProject.names_part`
+  (`done`: "story" | "speakers" | "voices"; `of` = `_names_of()`, the
+  transcript + language + series it belongs to), and each finished part of
+  the speaker check stays in `tr_cache["speakers"]`: after the day's quota
+  Continue asks only the rest (#119). `forget_names_part()` when the task is
+  done, or an earlier one ran again. Not kept: a part the small model answered
+  in the bigger one's place.
+- `_ask_names()` sends the whole story (`_STORY_LETTERS`) to the bigger
   model (`translate_polish`, up to 240 s). Every character's name becomes a
   term with its spelling in the dub's language, and so does each short form
   (三柱 for 沈三柱): names stayed Chinese in finished dubs. `_real_name()`
@@ -681,6 +690,13 @@ Names, speakers, address words (2026-12-24, tested on real scenes):
   kept in `story_context`. Asked before the speakers were right, a wife
   called her husband "father". `_one_family_words()`: one family says either
   ម៉ែ/ពុក or ម៉ាក់/ប៉ា.
+- `_context_block(p, idx=…)` / `_story_for()`: a request about lines `idx`
+  carries the address rows of the people who speak there (rows typed by hand
+  always). Cache keys don't depend on it.
+- `_fix_mishearings()` asks the review's model (`translate_polish`), 120 lines
+  a request, several at once. `tr_cache["misheard"]`: `_sha1("review", text)`
+  = its answer, `_sha1(text)` = the small model's; what only the small one
+  found right is asked once more.
 - Money and weight: `numbers.yuan()` / `_fix_money()` (yuan is យ័ន, never riel
   or baht), 斤 is half a kilo. The built-in term hints (`_term_hints`) only
   name words the video says: 厨神系统 had become the "billionaire system".
@@ -955,7 +971,9 @@ cloning engines.
   Since 2026-12-24: `chat(..., wait_s=)` gives a long task (names, speakers,
   address words) more than those 90 s; and one slow answer no longer skips a
   model that answered in the last 10 minutes (`_hangs`): after one, 20-73
-  requests of a dub had gone to the small model.
+  requests of a dub had gone to the small model. `chat()` calls Google's
+  "retry in …" `again_s`: it used to overwrite `wait_s`, so the key after a
+  refused one got 11 h (or 90 s) to answer.
   The dub sends AI batches `_AI_WORKERS` (3) at a time
   (`DubEngine._parallel`): translate, review, meaning check, shortening; a
   batch whose earlier lines are not translated yet sees them in the original.
@@ -1036,6 +1054,8 @@ class DownloadItem: id: str; url: str; title: str = ""; status: str = "queued"
     # queued|fetching_meta|downloading|paused|done|error
     progress: float = 0.0; speed: str = ""; eta: str = ""; filepath: str = ""
     thumbnail: str = ""; error: str = ""; series: str = ""
+    why: (en, km) = ("", "")   # the reason alone (_why_failed); the DL tab
+    # shows the last failed download's in red under its list (fail_label)
 class DownloadQueue:
     def __init__(self, library: "Library", out_dir: str | None = None): ...
     def add(self, url: str, series: str = "") -> DownloadItem      # also batch: add_many
@@ -1054,6 +1074,16 @@ class Library:      # SQLite app_data_dir()/library.db, thread-safe
     def delete_episode(self, episode_id) / delete_series(series_id)
     def find_episode_by_path(self, path: str) -> dict | None
 ```
+Links: `video_link()` turns what people copy into what yt-dlp knows (Douyin's
+`?modal_id=`; Bilibili's English site, phone and short links, `_bili_link`:
+of `/en/video/BV…` yt-dlp took the web page for the video). `scan_url` refuses
+a link that only offers a web page (`_is_web_page`). `_why_failed()`: plain
+words (en, km) for a web page, a browser login that cannot be read, Hongguo;
+else yt-dlp's own.
+**yt-dlp ages:** sites change and old versions stop working. Since late Nov
+2026 Bilibili's servers refuse a request for a whole file (403); only ≥
+2026.12.12 asks in parts. When one site fails, look at yt-dlp's issues and
+update it first (`requirements.txt`, then rebuild the portable).
 
 ### app/core/model_manager.py
 ```python
@@ -1333,7 +1363,7 @@ def startup_report() -> dict  # {gpu: str|None, vram_gb, cuda: bool, disk_free_g
 
 ## Packaging
 - `requirements.txt` pinned versions (PySide6, faster-whisper, edge-tts,
-  yt-dlp, demucs, paddleocr+paddlepaddle, onnxruntime, opencv-python-headless,
+  yt-dlp[default] ≥ 2026.12.12, demucs, paddleocr+paddlepaddle, onnxruntime, opencv-python-headless,
   pillow, uharfbuzz, numpy, requests, keyring, torch installed separately —
   document CUDA wheel line in README).
 - `build_exe.py` → PyInstaller one-dir via `recapstudio.spec` (collect PySide6,

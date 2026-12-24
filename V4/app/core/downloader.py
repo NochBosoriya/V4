@@ -247,6 +247,7 @@ class DownloadItem:
     filepath: str = ""
     thumbnail: str = ""
     error: str = ""
+    why: tuple[str, str] = ("", "")   # the reason alone: (English, Khmer)
     series: str = ""
     index: int = 0          # episode number: file name starts "EP001 - "
     quality: str = ""       # key of QUALITIES, fixed when the item is added
@@ -603,12 +604,42 @@ def _uploader(info: dict) -> str:
     return str(info.get("uploader") or info.get("channel") or info.get("uploader_id") or "")
 
 
+# Bilibili's English site: www.bilibili.com/en/video/BV…, space.bilibili.com/en/<id>
+_BILI_PAGE = re.compile(r"^(?:/[a-z]{2}(?:-[a-z]{2,4})?)?(/(?:video|bangumi|festival|list|"
+                        r"medialist|cheese|audio|opus)/.*)$", re.I)
+_BILI_SPACE = re.compile(r"^/[a-z]{2}(?:-[a-z]{2,4})?(/\d+(?:/.*)?)$", re.I)
+_BILI_VIDEO = re.compile(r"^(?:/video)?/(BV[0-9a-z]{10}|av\d+)/?$", re.I)
+
+
+def _bili_link(raw: str, parts, host: str) -> str:
+    """Bilibili's English site, phone pages and short links show the same
+    videos, but yt-dlp only knows www.bilibili.com/video/<id>: of the
+    English page it took the web page itself for the video ("extracted
+    extension ('html')", 10 tries on 23-24 Dec). Of the query only the part
+    (?p=N) says which video it is."""
+    m = _BILI_SPACE.match(parts.path) if host == "space.bilibili.com" else None
+    if m:
+        return parts._replace(path=m[1]).geturl()
+    if host not in ("www.bilibili.com", "bilibili.com", "m.bilibili.com", "b23.tv"):
+        return raw
+    m = _BILI_PAGE.match(parts.path)
+    path = m[1] if m else parts.path
+    video = _BILI_VIDEO.match(path)
+    if video:
+        part = [v for k, v in parse_qsl(parts.query) if k == "p" and v.isdigit()]
+        return (f"https://www.bilibili.com/video/{video[1]}" + (f"?p={part[0]}" if part else ""))
+    if m and host != "b23.tv":
+        return parts._replace(netloc="www.bilibili.com", path=path).geturl()
+    return raw
+
+
 def video_link(url: str) -> str:
-    """The link yt-dlp can read for a link copied from a feed: Douyin's
-    feed, search and profile pages open a video in a pop-up and keep its
-    number in ?modal_id= (douyin.com/jingxuan?modal_id=7716…: "Unsupported
-    URL" twice on 20 Dec) — yt-dlp only knows douyin.com/video/<number>.
-    Any other link is returned as it is."""
+    """The link yt-dlp can read for a link copied from a feed or another
+    edition of a site. Douyin's feed, search and profile pages open a video
+    in a pop-up and keep its number in ?modal_id= (douyin.com/jingxuan?
+    modal_id=7716…: "Unsupported URL" twice on 20 Dec) — yt-dlp only knows
+    douyin.com/video/<number>; Bilibili: see _bili_link. Any other link is
+    returned as it is."""
     raw = (url or "").strip()
     try:
         parts = urlsplit(raw if "://" in raw else "https://" + raw)
@@ -620,6 +651,8 @@ def video_link(url: str) -> str:
         for k, v in parse_qsl(parts.query):
             if k in ("modal_id", "vid") and v.isdigit():
                 return f"https://www.douyin.com/video/{v}"
+    if host == "b23.tv" or host == "bilibili.com" or host.endswith(".bilibili.com"):
+        return _bili_link(raw, parts, host)
     return raw
 
 
@@ -672,11 +705,68 @@ def _is_hongguo(url: str) -> bool:
     return "hongguo" in urlsplit(url if "://" in url else "https://" + url).netloc.lower()
 
 
-def _scan_error(url: str, exc: BaseException) -> AppError:
+# a page yt-dlp has no reader for, saved as if it were the video
+_WEB_PAGE_EXTS = ("html", "htm", "xhtml")
+WEB_PAGE_NOTE = (
+    "This link opens a web page, not a video the app can download. Open the video "
+    "itself in your browser, then copy the address from there.",
+    "តំណនេះបើកទៅទំព័រវេប មិនមែនវីដេអូដែលកម្មវិធីអាចទាញយកបានទេ។ សូមបើកវីដេអូនោះ"
+    "ផ្ទាល់ក្នុងកម្មវិធីរុករក រួចចម្លងអាសយដ្ឋានពីទីនោះ។")
+
+
+def _login_note(msg: str, cookies: str) -> tuple[str, str] | None:
+    """Plain words for yt-dlp failing to read a browser's login (the
+    "Cookies from …" choice); None: the message is about something else."""
+    name = cookies[8:].title() if cookies.startswith("browser:") else ""
+    m = re.search(r"could not find (\w+) cookies database", msg, re.I)
+    if m:
+        b = m[1].title()
+        return (f"Login is set to {b}, but {b} is not on this PC or was never opened. "
+                f"Set Login to None (public videos need no login), or pick the browser "
+                f"you use.",
+                f"ការចូលគណនីកំណត់ទៅ {b} ប៉ុន្តែកុំព្យូទ័រនេះគ្មាន {b} ឬមិនធ្លាប់បើកវាទេ។ "
+                f"សូមជ្រើស «គ្មាន» នៅត្រង់ ចូលគណនី (វីដេអូសាធារណៈមិនត្រូវការចូលគណនីទេ) "
+                f"ឬជ្រើសកម្មវិធីរុករកដែលអ្នកប្រើ។")
+    b = name or "Chrome"
+    if re.search(r"could not copy \w+ cookie database", msg, re.I):
+        return (f"{b} is open and keeps its login locked. Close {b} completely and try "
+                f"again, or set Login to None (public videos need no login).",
+                f"{b} កំពុងបើក ហើយចាក់សោការចូលគណនីរបស់វា។ សូមបិទ {b} ទាំងស្រុង រួចសាកម្ដងទៀត "
+                f"ឬជ្រើស «គ្មាន» នៅត្រង់ ចូលគណនី (វីដេអូសាធារណៈមិនត្រូវការចូលគណនីទេ)។")
+    if re.search(r"failed to decrypt with dpapi", msg, re.I):
+        return (f"{b} does not let other programs read its login. Set Login to None (public "
+                f"videos need no login), or use Firefox or a cookies.txt file.",
+                f"{b} មិនអនុញ្ញាតឱ្យកម្មវិធីផ្សេងអានការចូលគណនីរបស់វាទេ។ សូមជ្រើស «គ្មាន» "
+                f"នៅត្រង់ ចូលគណនី (វីដេអូសាធារណៈមិនត្រូវការចូលគណនីទេ) ឬប្រើ Firefox "
+                f"ឬឯកសារ cookies.txt។")
+    return None
+
+
+def _why_failed(url: str, exc: BaseException, cookies: str = "") -> tuple[str, str]:
+    """(English, Khmer) reason a link could not be read or downloaded: plain
+    words for what people met, else yt-dlp's own message."""
     msg = _ydl_error(exc)
+    note = _login_note(msg, cookies)
+    if note:
+        return note
     if _is_hongguo(url):
+        return HONGGUO_NOTE
+    m = re.search(r"extracted extension \('(\w+)'\)", msg)
+    if m and m[1].lower() in _WEB_PAGE_EXTS:
+        return WEB_PAGE_NOTE
+    if isinstance(exc, AppError):
+        return exc.en, exc.km
+    return msg, msg
+
+
+def _scan_error(url: str, exc: BaseException, cookies: str = "") -> AppError:
+    msg = _ydl_error(exc)
+    why = _why_failed(url, exc, cookies)
+    if why is HONGGUO_NOTE:
         # yt-dlp only says "Unsupported URL"
-        return AppError(f"{HONGGUO_NOTE[0]} (yt-dlp: {msg})", HONGGUO_NOTE[1])
+        return AppError(f"{why[0]} (yt-dlp: {msg})", why[1])
+    if why[0] != msg:
+        return AppError(*why)
     return AppError(f"Could not read this link: {msg}",
                     f"មិនអាចអានតំណនេះបានទេ៖ {msg}")
 
@@ -703,18 +793,22 @@ def scan_url(url: str, cookies: str = "", progress=None,
             info = ydl.extract_info(target, download=False)
         except Exception as exc:
             if not want_id:
-                raise _scan_error(raw, exc) from exc
+                raise _scan_error(raw, exc, cookies) from exc
             # the video's list is private or gone: show just the video
             video_url, want_id = f"https://www.youtube.com/watch?v={want_id}", ""
             try:
                 info = ydl.extract_info(video_url, download=False)
             except Exception as exc2:
-                raise _scan_error(raw, exc2) from exc2
+                raise _scan_error(raw, exc2, cookies) from exc2
         _check_cancel(cancel)
         if not info:
             raise AppError(f"Could not read this link: {raw}",
                            f"មិនអាចអានតំណនេះបានទេ៖ {raw}")
         if info.get("entries") is None:
+            if _is_web_page(info):
+                # said here, not after "Download": the card showed the page's
+                # title as if it were the video, then the download failed
+                raise AppError(*WEB_PAGE_NOTE)
             return _video_result(raw, ydl, info)
     res = _playlist_result(raw, info)
     missing = [e for e in res.entries if not e.title]
@@ -728,6 +822,12 @@ def scan_url(url: str, cookies: str = "", progress=None,
             e.matched = True
     _progress(progress, 1.0, "Done")
     return res
+
+
+def _is_web_page(info: dict) -> bool:
+    """All a link has to offer is a web page: yt-dlp refuses to save it."""
+    exts = {str(f.get("ext") or "").lower() for f in info.get("formats") or [info]}
+    return bool(exts) and exts <= set(_WEB_PAGE_EXTS)
 
 
 def _video_result(url: str, ydl, info: dict) -> ScanResult:
@@ -1504,10 +1604,6 @@ class DownloadQueue:
         self._reenqueue(item_id)
 
     def retry(self, item_id: str) -> None:
-        with self._lock:
-            item = self.items.get(item_id)
-        if item:
-            item.error = ""
         self._reenqueue(item_id)
 
     def cancel(self, item_id: str) -> None:
@@ -1575,6 +1671,7 @@ class DownloadQueue:
                 return
             self._flags[item_id] = _ItemFlags()  # fresh pause/cancel flags
             item.status = "queued"
+            item.error, item.why = "", ("", "")
             item.speed = ""
             item.eta = ""
         self._emit(item)
@@ -1616,9 +1713,9 @@ class DownloadQueue:
         except Exception as exc:  # noqa: BLE001 - captured into item.error
             log.exception("download failed: %s", item.url)
             item.status = "error"
-            why = HONGGUO_NOTE if _is_hongguo(item.url) else (exc, exc)
-            item.error = (f"Download failed: {why[0]} / "
-                          f"ការទាញយកបានបរាជ័យ: {why[1]}")
+            item.why = _why_failed(item.url, exc, self.cookies)
+            item.error = (f"Download failed: {item.why[0]} / "
+                          f"ការទាញយកបានបរាជ័យ: {item.why[1]}")
             item.speed = ""
             item.eta = ""
             self._emit(item)
@@ -1977,6 +2074,56 @@ if __name__ == "__main__":
         assert looks_like_url(good), good
     for bad in ("hello world", "hello", "", "   ", "file.mp4 now"):
         assert not looks_like_url(bad), bad
+
+    # Bilibili: every edition's link -> the one form yt-dlp knows
+    bv = "https://www.bilibili.com/video/BV13ZC1zVESM"
+    for link, want in {
+        "https://www.bilibili.com/en/video/BV13ZC1zVESM/?share_source=copy_web&vd_source=0a": bv,
+        "https://www.bilibili.com/en/video/BV13ZC1zVESM/?spm_id_from=333.337.x&vd_source=0a": bv,
+        "bilibili.com/en/video/BV13ZC1zVESM": bv,
+        "https://m.bilibili.com/video/BV13ZC1zVESM?buvid=X&is_story_h5=false&p=1": bv + "?p=1",
+        "https://www.bilibili.com/en/video/BV13ZC1zVESM/?p=12&vd_source=0a": bv + "?p=12",
+        "https://www.bilibili.com/BV13ZC1zVESM": bv, "https://b23.tv/BV13ZC1zVESM": bv,
+        "https://www.bilibili.com/video/av170001/": "https://www.bilibili.com/video/av170001",
+        "https://www.bilibili.com/en/bangumi/play/ep779770?from=x":
+            "https://www.bilibili.com/bangumi/play/ep779770?from=x",
+        "https://space.bilibili.com/en/208259/video": "https://space.bilibili.com/208259/video",
+        "https://space.bilibili.com/en/208259": "https://space.bilibili.com/208259",
+    }.items():
+        assert video_link(link) == want, (link, video_link(link))
+    for same in ("https://www.bilibili.tv/en/video/4789076738835968", "https://b23.tv/aBc12Xy",
+                 "https://space.bilibili.com/208259/lists/12?type=series",
+                 "https://www.bilibili.com/festival/x2026?bvid=BV13ZC1zVESM",
+                 "https://www.bilibili.com/list/ml2966331712?bvid=BV13ZC1zVESM",
+                 "https://live.bilibili.com/22908869", "https://t.bilibili.com/998134289197432852",
+                 "https://notbilibili.com/en/video/BV13ZC1zVESM", "https://www.bilibili.com/"):
+        assert video_link(same) == same, (same, video_link(same))
+    assert _url_key(video_link("https://www.bilibili.com/en/video/BV13ZC1zVESM/?from=search&seid=1")) \
+        == _url_key(bv)                                        # the same video: "already in the list"
+    q = DownloadQueue(Library(tmp / "lib3.db"))
+    assert q.add("https://www.bilibili.com/en/video/BV13ZC1zVESM/?vd_source=0a").url == bv
+    q.shutdown()
+
+    # a link that only leads to a web page is said to be one, before "Download"
+    assert _is_web_page({"ext": "html", "url": "u"}) and _is_web_page({"formats": [{"ext": "html"}]})
+    assert not _is_web_page({"ext": "mp4"}) and not _is_web_page({"formats": [{"ext": "html"}, {"ext": "mp4"}]})
+    assert not _is_web_page({"formats": []}) and not _is_web_page({})
+    raw_msg = Exception("ERROR: The extracted extension ('html') is unusual and will be skipped "
+                        "for safety reasons. If you believe this is an error, please report")
+    assert _why_failed("https://x.co/a", raw_msg) is WEB_PAGE_NOTE
+    assert _scan_error("https://x.co/a", raw_msg).en == WEB_PAGE_NOTE[0]
+    assert _why_failed("https://x.co/a", Exception("ERROR: The extracted extension ('exe') is unusual"))[0] \
+        .startswith("The extracted extension")
+    # the browser of the Login choice: not here / open / locked
+    ff = Exception("ERROR: could not find firefox cookies database in 'C:\\\\Users\\\\x'")
+    for u in ("https://x.co/a", "https://www.hongguoduanju.com/detail?series_id=1"):
+        en, km = _why_failed(u, ff, "browser:firefox")
+        assert "Login is set to Firefox" in en and "Firefox" in km and "C:" not in en, en
+    assert "Edge is open" in _why_failed("u", Exception("Could not copy Chrome cookie database. See "
+                                                        "https://x"), "browser:edge")[0]
+    assert "Chrome does not let" in _why_failed("u", Exception("Failed to decrypt with DPAPI. See x"),
+                                                "browser:chrome")[0]
+    assert _why_failed("https://x.co/a", AppError("en text", "km text")) == ("en text", "km text")
 
     # episode numbers from titles
     cases = {

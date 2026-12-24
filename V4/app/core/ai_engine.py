@@ -1400,7 +1400,10 @@ class AIEngine:
                             LOG_BUS.publish(f"[ai] {msg}")
                             break
                         if kind == "key_quota":
-                            wait_s = float(getattr(exc, "retry_after", 0) or 0)
+                            # (not wait_s, the time an answer may take: the next
+                            # key's request got this one's "retry in 5 s" — or
+                            # "in 11 h" — as its time to answer, 24 Dec)
+                            again_s = float(getattr(exc, "retry_after", 0) or 0)
                             scope = getattr(exc, "quota_scope", "")
                             if scope == "day":
                                 # Google named the daily quota: it comes back at
@@ -1419,7 +1422,7 @@ class AIEngine:
                                 # 35 refused keys of 11 projects for 19 min
                                 # and never reached the 36 keys that worked.)
                                 hold = self._project_refused(prov, mdl, key, project,
-                                                             wait_s if wait_s <= 120 else 0)
+                                                             again_s if again_s <= 120 else 0)
                                 log.info("%s key %s: refused on %s (per-minute limit of "
                                          "project %s) — that project's keys wait %.0f s",
                                          prov, _mask_key(key), mdl, project, hold)
@@ -1430,10 +1433,11 @@ class AIEngine:
                             # every request to this model waits, instead of
                             # trying key after key (#50)
                             self._learn_pace(prov, mdl, exc)
-                            hold = self._pace_refused(prov, mdl, wait_s if wait_s <= 120 else 0)
+                            hold = self._pace_refused(prov, mdl,
+                                                      again_s if again_s <= 120 else 0)
                             # the key itself: Google's retryDelay, else a minute
                             self._key_rest[(prov, key, mdl)] = (
-                                time.time() + (hold if 0 < wait_s <= 120
+                                time.time() + (hold if 0 < again_s <= 120
                                                else max(hold, _SHORT_REST_S)), "minute")
                             held_s = held.get((prov, mdl), 0.0) + hold
                             held[(prov, mdl)] = held_s
@@ -3259,6 +3263,23 @@ if __name__ == "__main__":
     waits.clear()
     ask(1, wait_s=240)
     check(f"…not for the model after it: {waits}", waits == [("big", 240), ("small", 0)])
+
+    def first_key_spent(provider, key, model, *a, **k):
+        waits.append((model, int(getattr(eng._tls, "read_s", 0) or 0)))
+        if len(waits) == 1:                    # out of today's quota: "retry in 11 h"
+            err = ProviderError("gemini HTTP 429: You exceeded your current quota",
+                                provider=provider, status_code=429, retryable=True)
+            err.model_problem, err.quota_scope, err.retry_after = "key_quota", "day", 40000.0
+            raise err
+        return model, 1, 1
+
+    eng._dispatch_chat = first_key_spent
+    for kw, want in (({"wait_s": 240}, 240), ({}, _FALLBACK_READ_S)):
+        fresh()
+        waits.clear()
+        ask(1, **kw)
+        check(f"a refused key does not change how long the next one may take: {waits}",
+              waits == [("big", want), ("big", want)])
     fresh()
     cfg.close()
     cfg = ConfigManager(pathlib.Path(tempfile.mkdtemp()) / "t10.db")

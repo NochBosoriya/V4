@@ -15,7 +15,9 @@ pillow==13.0.0
 
 # --- features (imported lazily; the app runs without them) ----------------
 # Downloads (DL tab)
-yt-dlp==2026.10.26
+# [default]: its helper scripts for YouTube (yt-dlp-ejs) come along. Older than
+# 2026.12.12 every Bilibili download is refused (HTTP 403)
+yt-dlp[default]==2026.12.12
 # Speech recognition (no PyTorch needed: CTranslate2 backend)
 faster-whisper==1.2.1
 ctranslate2==4.8.4

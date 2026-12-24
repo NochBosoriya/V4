@@ -363,6 +363,11 @@ _EVERYDAY_NOTE = "everyday word"     # note of a glossary entry that is a help, 
 # The quick, cheap models (the drafts' work): who says what in a scene is
 # beyond them (_ai_check_speakers).
 _SMALL_MODEL = re.compile(r"lite|(?<!ge)mini|nano|haiku|gemma|small|-\d{1,2}b\b", re.I)
+# the AI's answers a project keeps (DubProject.tr_cache), so that nothing is
+# asked twice; every one is read back when the project is opened ("numbers"
+# was not: after a restart the number repairs were asked again)
+_KEPT_ANSWERS = ("draft", "review", "check", "shorten", "misheard", "notes", "numbers",
+                 "speakers")
 _SCENE_LINES = 150          # lines of one speaker check, cut where the talk pauses
 _MOST_PAIRS = 24            # pairs of characters given fixed words for "I" and "you"
 # a role in someone's family (_talking_pairs)
@@ -946,9 +951,11 @@ class DubProject:
         self.output = ""
         # finished translate / review / check / shorten results, so a failed
         # run resumes and a re-run gives the same lines
-        self.tr_cache: dict[str, dict[str, str]] = {"draft": {}, "review": {},
-                                                    "check": {}, "shorten": {},
-                                                    "misheard": {}, "notes": {}}
+        self.tr_cache: dict[str, dict[str, str]] = {k: {} for k in _KEPT_ANSWERS}
+        # Names & glossary stopped part-way (the day's AI quota used up): what
+        # it had finished (DubEngine._names_got), Continue goes on from there;
+        # its speaker check's finished parts are in tr_cache["speakers"]
+        self.names_part: dict = {}
         self.speaker_score = 0.0     # voice-clustering silhouette (0 = unclear)
         # removing the original voices failed and the user chose to dub with
         # them left under the new voices (the Dub tab's "Keep the original
@@ -995,7 +1002,8 @@ class DubProject:
             "steps": self.steps,
             "voice_track": self.voice_track, "mix_wav": self.mix_wav,
             "srt_path": self.srt_path, "output": self.output,
-            "tr_cache": self.tr_cache, "speaker_score": self.speaker_score,
+            "tr_cache": self.tr_cache, "names_part": self.names_part,
+            "speaker_score": self.speaker_score,
             "keep_voices": self.keep_voices,
             "bad_sound": self.bad_sound, "accept_bad_sound": self.accept_bad_sound,
             "clips_checked": self.clips_checked,
@@ -1031,12 +1039,8 @@ class DubProject:
         p.check_glossary = {str(k): str(v) for k, v in
                             dict(d.get("check_glossary") or {}).items()}
         tc = d.get("tr_cache") if isinstance(d.get("tr_cache"), dict) else {}
-        p.tr_cache = {"draft": dict(tc.get("draft") or {}),
-                      "review": dict(tc.get("review") or {}),
-                      "check": dict(tc.get("check") or {}),
-                      "shorten": dict(tc.get("shorten") or {}),
-                      "misheard": dict(tc.get("misheard") or {}),
-                      "notes": dict(tc.get("notes") or {})}
+        p.tr_cache = {k: dict(tc.get(k) or {}) for k in _KEPT_ANSWERS}
+        p.names_part = dict(d.get("names_part") or {})
         p.characters = [_from_dict(Character, x)
                         for x in d.get("characters") or []]
         p.glossary = [_from_dict(GlossaryTerm, x)
@@ -1165,9 +1169,17 @@ class DubProject:
             self.check_wait = ""
         if "translate" in later:
             self.check_glossary = {}
+        if "glossary" in later:
+            self.forget_names_part()
         for s in STEP_IDS[STEP_IDS.index(step):]:
             if self.steps[s]["status"] != "pending":
                 self.steps[s] = {"status": "pending", "note": ""}
+
+    def forget_names_part(self) -> None:
+        """Names & glossary is finished, or starts anew: nothing of a stopped
+        run is used."""
+        self.names_part = {}
+        self.tr_cache["speakers"] = {}
 
     def next_step(self) -> str | None:
         for s in STEP_IDS:
@@ -3107,6 +3119,8 @@ class DubEngine:
                            f"ជំហាន {step} បរាជ័យ៖ {exc}") from exc
         status, note = result if isinstance(result, tuple) else ("done", str(result or ""))
         # everything after a re-run step is stale now
+        if "glossary" in STEP_IDS[idx + 1:]:
+            project.forget_names_part()
         for later in STEP_IDS[idx + 1:]:
             if project.steps[later]["status"] != "pending":
                 project.steps[later] = {"status": "pending", "note": ""}
@@ -4299,6 +4313,92 @@ class DubEngine:
 
     # -- step 5: glossary ---------------------------------------------------
     def _step_glossary(self, p: DubProject, progress, cancel):
+        """The story, the names and the terms (one request), who says each
+        line (one per part of the film), how they address each other (one).
+        What is finished stays with the project: when the day's AI quota ends
+        in between, Continue goes on from there. It used to begin again with
+        the first request, whose new answer changed every later question
+        (#119)."""
+        at = p.names_part
+        if at.get("of") != _names_of(p):          # a new run, or other lines by now
+            at = self._names_got(p, "story", self._ask_names(p, progress, cancel))
+        else:
+            log.info("names & glossary goes on after \"%s\"", at.get("done"))
+        note = str(at.get("note") or "")
+        if at.get("done") == "story":
+            before = len(p.lines)
+            # CAM++ prints group voices well even at a silhouette of 0.15
+            # (a drama's clustering scored 0.16 with every long line right)
+            campplus = any(c.embed_method == "campplus" for c in p.characters)
+            judged = any(ln.voice_ev for ln in p.lines)
+            if (len(p.characters) < 2 or not judged
+                    and p.speaker_score < (0.05 if campplus else 0.15)):
+                assigned = self._ai_assign_speakers(p, progress, cancel)
+                if assigned and judged and len(p.characters) > 1:
+                    # one voice says every part: it cannot tell who speaks, nor
+                    # whether that is a man or a woman — the story decides
+                    for ln in p.lines:
+                        ln.voice_ev = ln.voice_child = ln.voice_conf = 0.0
+                        ln.voice_gender = ln.print_gender = ""
+                        ln.voice_sure = False
+                if assigned:
+                    note += (f"; voices too alike (separation {p.speaker_score:.2f}): "
+                             f"AI assigned {assigned} lines to {len(p.characters)} characters")
+            else:
+                moved = self._ai_check_speakers(p, progress, cancel)
+                if moved:
+                    note += f"; {moved} lines moved to the right speaker"
+            p.lines = merge_fragments(p.lines, p.src_lang)
+            p.recount()
+            if len(p.lines) < before:
+                note += f"; {before - len(p.lines)} fragments joined into sentences"
+            at = self._names_got(
+                p, "speakers", note, genders={c.id: c.gender for c in p.characters},
+                one_voice=judged and not any(ln.voice_ev for ln in p.lines))
+        if at.get("done") == "speakers":
+            # lines moved to other speakers, fragments joined, genders read from
+            # the dialogue: the per-line voice genders measured in the speakers
+            # step are stale now — measure the final lines and decide again
+            # which ones get the other gender's voice (the characters' genders
+            # stay as they are)
+            story_g = at.get("genders") or {}
+            switched = 0 if at.get("one_voice") else self._detect_genders(
+                p, progress, cancel, keep_characters=True, ai_check=True)
+            heard = [c for c in p.characters if c.gender != story_g.get(c.id, c.gender)
+                     and c.gender_source != "user"]
+            if heard:
+                note += ("; voiced as heard, not as the story says: "
+                         + ", ".join(c.label() for c in heard))
+                # the translation reads the story: say how these characters speak
+                p.story_context = (p.story_context + "\nVoices: " + "; ".join(
+                    f"{c.label()} is heard as {'a woman' if c.gender == 'F' else 'a man'} "
+                    f"(body swap / rebirth): translate {c.label()}'s lines with "
+                    f"{'female' if c.gender == 'F' else 'male'} forms" for c in heard)).strip()
+            if switched:
+                note += f"; {switched} lines voiced with the other gender"
+            self._names_got(p, "voices", note)
+        _emit(progress, 0.97, "Working out how they address each other")
+        pairs = self._ask_address(p, cancel)
+        if pairs:
+            # #106: one way of saying "I" / "you" per pair for the whole video
+            # (batches used ឯង in one line and អ្នក in the next for the same
+            # people); in the Context box, so it can be corrected at the stop
+            p.story_context = (p.story_context + "\n" + ADDRESS_HEAD + "\n"
+                               + "\n".join(pairs)).strip()
+        p.forget_names_part()
+        return note
+
+    @staticmethod
+    def _names_got(p: DubProject, done: str, note: str, **more) -> dict:
+        """Remember how far Names & glossary came: "story" (names, story and
+        terms), "speakers" (every line is with its speaker) or "voices"."""
+        p.names_part = {"done": done, "of": _names_of(p), "note": note, **more}
+        p.save()
+        return p.names_part
+
+    def _ask_names(self, p: DubProject, progress, cancel) -> str:
+        """The story, who the characters are and the terms, in one request.
+        Returns the task's note."""
         series_terms = 0
         # the AI's terms of an earlier run are asked for again (a wrong one
         # stayed for good and the meaning check enforced it: 神豪系统 →
@@ -4508,60 +4608,6 @@ class DubEngine:
             note += f"; {series_terms} terms from the series"
         if joined:
             note += f"; {len(joined)} found twice joined into one character"
-        before = len(p.lines)
-        # CAM++ prints group voices well even at a silhouette of 0.15
-        # (a drama's clustering scored 0.16 with every long line right)
-        campplus = any(c.embed_method == "campplus" for c in p.characters)
-        judged = any(ln.voice_ev for ln in p.lines)
-        if (len(p.characters) < 2 or not judged
-                and p.speaker_score < (0.05 if campplus else 0.15)):
-            assigned = self._ai_assign_speakers(p, progress, cancel)
-            if assigned and judged and len(p.characters) > 1:
-                # one voice says every part: it cannot tell who speaks, nor
-                # whether that is a man or a woman — the story decides
-                for ln in p.lines:
-                    ln.voice_ev = ln.voice_child = ln.voice_conf = 0.0
-                    ln.voice_gender = ln.print_gender = ""
-                    ln.voice_sure = False
-            if assigned:
-                note += (f"; voices too alike (separation {p.speaker_score:.2f}): "
-                         f"AI assigned {assigned} lines to {len(p.characters)} characters")
-        else:
-            moved = self._ai_check_speakers(p, progress, cancel)
-            if moved:
-                note += f"; {moved} lines moved to the right speaker"
-        p.lines = merge_fragments(p.lines, p.src_lang)
-        p.recount()
-        if len(p.lines) < before:
-            note += f"; {before - len(p.lines)} fragments joined into sentences"
-        # lines moved to other speakers, fragments joined, genders read from
-        # the dialogue: the per-line voice genders measured in the speakers
-        # step are stale now — measure the final lines and decide again
-        # which ones get the other gender's voice (the characters' genders
-        # stay as they are)
-        story_g = {c.id: c.gender for c in p.characters}
-        one_voice = judged and not any(ln.voice_ev for ln in p.lines)
-        switched = 0 if one_voice else self._detect_genders(
-            p, progress, cancel, keep_characters=True, ai_check=True)
-        heard = [c for c in p.characters if c.gender != story_g[c.id]]
-        if heard:
-            note += ("; voiced as heard, not as the story says: "
-                     + ", ".join(c.label() for c in heard))
-            # the translation reads the story: say how these characters speak
-            p.story_context = (p.story_context + "\nVoices: " + "; ".join(
-                f"{c.label()} is heard as {'a woman' if c.gender == 'F' else 'a man'} "
-                f"(body swap / rebirth): translate {c.label()}'s lines with "
-                f"{'female' if c.gender == 'F' else 'male'} forms" for c in heard)).strip()
-        if switched:
-            note += f"; {switched} lines voiced with the other gender"
-        _emit(progress, 0.97, "Working out how they address each other")
-        pairs = self._ask_address(p, cancel)
-        if pairs:
-            # #106: one way of saying "I" / "you" per pair for the whole video
-            # (batches used ឯង in one line and អ្នក in the next for the same
-            # people); in the Context box, so it can be corrected at the stop
-            p.story_context = (p.story_context + "\n" + ADDRESS_HEAD + "\n"
-                               + "\n".join(pairs)).strip()
         return note
 
     @staticmethod
@@ -4824,6 +4870,7 @@ class DubEngine:
         known: list[dict] = []
         labels: dict[int, str] = {}
         chunk = 100
+        cache = p.tr_cache.setdefault("speakers", {})      # as in _ai_check_speakers
         for b0 in range(0, len(p.lines), chunk):
             _check_cancel(cancel)
             part = p.lines[b0:b0 + chunk]
@@ -4832,14 +4879,21 @@ class DubEngine:
             given = ("Characters so far (reuse these ids): "
                      + json.dumps(known, ensure_ascii=False) + "\n") if known else ""
             _emit(progress, 0.6 + 0.4 * b0 / len(p.lines), "Working out who says what")
+            asked = (f"Story: {p.story_context[:_STORY_PART]}\n{given}"
+                     f"\nTranscript:\n{body}\n\nReturn the JSON now.")
+            key = _sha1("assign", asked)
             try:
-                res = self.ai.chat(      # beyond the drafts' small model
-                    feature="translate_polish", json_mode=True, temperature=0.1,
-                    max_tokens=8192, cancel=cancel, system=system,
-                    messages=[{"role": "user", "content":
-                               f"Story: {p.story_context[:_STORY_PART]}\n{given}"
-                               f"\nTranscript:\n{body}\n\nReturn the JSON now."}])
-                data = extract_json(res.text)
+                if key in cache:
+                    data = json.loads(cache[key])
+                else:
+                    res = self.ai.chat(      # beyond the drafts' small model
+                        feature="translate_polish", json_mode=True, temperature=0.1,
+                        max_tokens=8192, cancel=cancel, system=system,
+                        messages=[{"role": "user", "content": asked}])
+                    data = extract_json(res.text)
+                    if isinstance(data, dict):
+                        cache[key] = json.dumps(data, ensure_ascii=False)
+                        p.save()
             except CancelledError:
                 raise
             except Exception as exc:
@@ -4909,6 +4963,9 @@ class DubEngine:
         where the voice is not certain (_who_speaks), the bigger model left
         6. The small one gets worse that way (50), so when it is the one
         that answers, the old question is asked (_wrong_labels).
+        A finished part is kept until the whole task is done: Continue after
+        the day's quota asks only the rest (#119), and once more the parts
+        the small model had answered in the bigger one's place.
         Returns how many lines moved."""
         if len(p.characters) < 2 or len(p.lines) < 4:
             return 0
@@ -4920,14 +4977,25 @@ class DubEngine:
         state = {"small": 2 if small else 0, "old": 0, "failed": False}
         said: dict[int, str] = {}
         lock = threading.Lock()
+        cache = p.tr_cache.setdefault("speakers", {})
+        cast = [f"{c.id} {c.gender} {c.age}" for c in p.characters]
 
         def ask(part: tuple[int, int]) -> None:
             if state["failed"]:
                 return
+            key = _sha1("labels" if small else "who", *cast, *(
+                f"{i} {ln.speaker} {self._sounds_like(p, ln)} {ln.source}"
+                for i, ln in enumerate(p.lines[slice(*part)], part[0]) if not ln.skip))
+            kept = cache.get(key)
+            if kept is not None:
+                with lock:
+                    said.update({int(i): sp for i, sp in json.loads(kept).items()})
+                return
             try:
-                got = None
+                got, best = None, small
                 if state["small"] < 2:       # twice in a row the small model: the
                     got, by_small = self._who_speaks(p, *part, cancel)      # bigger is out
+                    best = got is not None
                     with lock:
                         state["small"] = state["small"] + 1 if by_small else 0
                 if got is None:
@@ -4936,6 +5004,9 @@ class DubEngine:
                     got = self._wrong_labels(p, *part, cancel)
                 with lock:
                     said.update(got)
+                    if best:
+                        cache[key] = json.dumps(got)
+                        p.save()
             except CancelledError:
                 raise
             except Exception as exc:
@@ -5152,8 +5223,26 @@ class DubEngine:
         One AI pass over the transcript names such words from the scene; a
         correction is taken only when it sounds like what was heard, and a
         line is corrected at most once (`heard` keeps the recognised words).
+        The review's model is asked, one request per 120 lines: the drafts'
+        small one let 白跑 ("came for nothing") pass for 白嫖 ("for free",
+        #118). What only the small one has seen and found right is asked once
+        more when the bigger one can answer.
         Returns "heard → meant" notes."""
         cache = p.tr_cache.setdefault("misheard", {})
+        try:
+            small = bool(_SMALL_MODEL.search(self.config.get_route("translate_polish").model))
+        except Exception:
+            small = False
+
+        def seen(text: str) -> str | None:
+            """What an earlier run made of a line; None: to be asked."""
+            got = cache.get(_sha1("review", text))
+            if got is None:
+                got = cache.get(_sha1(text))
+                if got == text and not small:
+                    return None
+            return got
+
         fixed: list[str] = []
         # a line heard the same as in an earlier run gets that run's
         # correction again (a new transcription used to lose it: 领配 came
@@ -5161,7 +5250,7 @@ class DubEngine:
         for i, l in enumerate(p.lines):
             if l.heard or l.on_screen or l.skip or self._hand_edited(l):
                 continue
-            meant = cache.get(_sha1(l.source))
+            meant = seen(l.source)
             if meant and meant != l.source:
                 l.heard, l.source = l.source, meant
                 l.text, l.tts_key = "", ""
@@ -5169,7 +5258,7 @@ class DubEngine:
         # the video's own subtitles are the script: nothing misheard there
         todo = [i for i, l in enumerate(p.lines)
                 if l.source.strip() and not l.heard and not l.on_screen and not l.skip
-                and not self._hand_edited(l) and _sha1(l.source) not in cache]
+                and not self._hand_edited(l) and seen(l.source) is None]
         if not todo:
             return fixed
         src = _lang_name(p.src_lang) if p.src_lang else "the source language"
@@ -5185,20 +5274,28 @@ class DubEngine:
             "Respond with ONLY one JSON object: {\"rows\": [{\"line\": <number>, "
             "\"heard\": <the exact words as written>, \"meant\": <replacement>}]} — "
             "an empty list when nothing is misheard.")
-        for b0 in range(0, len(todo), 120):
-            _check_cancel(cancel)
-            chunk = todo[b0:b0 + 120]
+        story = self._plain_story(p)[:_STORY_PART]
+        found: dict[int, str] = {}
+        state = {"small": False}           # the small model answered: the bigger is out
+        lock = threading.Lock()
+
+        def ask(chunk: list[int]) -> None:
+            if state["small"]:             # it has nothing new to say on its own lines
+                chunk = [i for i in chunk if _sha1(p.lines[i].source) not in cache]
+                if not chunk:
+                    return
             # lines already confirmed (on-screen subtitles) are shown as the
             # scene around the ones to check, and are not changed
             shown = range(max(0, chunk[0] - 3), min(len(p.lines), chunk[-1] + 4))
+            mine = set(chunk)
             body = "\n".join(f"{i + 1}. {p.lines[i].source}" for i in shown
-                             if i in chunk or p.lines[i].on_screen)
+                             if i in mine or p.lines[i].on_screen)
             try:
                 res = self.ai.chat(
-                    feature="translate_draft", json_mode=True, temperature=0.1,
-                    max_tokens=3000, cancel=cancel, system=system,
+                    feature="translate_polish", json_mode=True, temperature=0.1,
+                    max_tokens=8192, cancel=cancel, system=system, wait_s=180,
                     messages=[{"role": "user", "content":
-                               f"Story: {p.story_context[:_STORY_PART]}\n\nTranscript:\n{body}"
+                               f"Story: {story}\n\nTranscript:\n{body}"
                                "\n\nReturn the JSON now."}])
                 data = extract_json(res.text)
             except CancelledError:
@@ -5207,34 +5304,43 @@ class DubEngine:
                 if ai_unavailable(exc):
                     raise    # stop: a later run does this pass
                 log.warning("mishearing check failed (%s); transcript kept", exc)
-                continue
+                return
+            by_small = bool(_SMALL_MODEL.search(str(getattr(res, "model", "") or "")))
             rows = data.get("rows") if isinstance(data, dict) else data
-            for r in rows or []:
-                if not isinstance(r, dict):
-                    continue
-                try:
-                    i = int(r.get("line")) - 1
-                except (TypeError, ValueError):
-                    continue
-                heard = str(r.get("heard") or "").strip()
-                meant = str(r.get("meant") or "").strip()
-                if i not in chunk or not heard or not meant or heard.lower() == meant.lower():
-                    continue
-                line = p.lines[i].source
-                pos = line.lower().find(heard.lower())
-                if pos < 0 or heard.lower() in names or meant.lower() in names:
-                    continue
-                if not sounds_alike(heard, meant, cjk, _base_lang(p.src_lang)):
-                    log.info("line %d: mishearing %r → %r not taken (does not sound alike)",
-                             i + 1, heard, meant)
-                    continue
-                p.lines[i].heard = line
-                p.lines[i].source = line[:pos] + meant + line[pos + len(heard):]
-                p.lines[i].text, p.lines[i].tts_key = "", ""
-                fixed.append(f"{heard} → {meant}")
-                log.info("line %d: misheard %r → %r", i + 1, heard, meant)
-            for i in chunk:
-                cache[_sha1(p.lines[i].heard or p.lines[i].source)] = p.lines[i].source
+            with lock:
+                state["small"] = state["small"] or by_small
+                for r in rows or []:
+                    if not isinstance(r, dict):
+                        continue
+                    try:
+                        i = int(r.get("line")) - 1
+                    except (TypeError, ValueError):
+                        continue
+                    heard = str(r.get("heard") or "").strip()
+                    meant = str(r.get("meant") or "").strip()
+                    if i not in mine or not heard or not meant or heard.lower() == meant.lower():
+                        continue
+                    line = p.lines[i].source
+                    pos = line.lower().find(heard.lower())
+                    if pos < 0 or heard.lower() in names or meant.lower() in names:
+                        continue
+                    if not sounds_alike(heard, meant, cjk, _base_lang(p.src_lang)):
+                        log.info("line %d: mishearing %r → %r not taken (does not sound alike)",
+                                 i + 1, heard, meant)
+                        continue
+                    p.lines[i].heard = line
+                    p.lines[i].source = line[:pos] + meant + line[pos + len(heard):]
+                    p.lines[i].text, p.lines[i].tts_key = "", ""
+                    found[i] = f"{heard} → {meant}"
+                    log.info("line %d: misheard %r → %r", i + 1, heard, meant)
+                for i in chunk:
+                    ln = p.lines[i]
+                    was = ln.heard or ln.source
+                    cache[_sha1(was) if by_small else _sha1("review", was)] = ln.source
+                p.save()                   # keep finished parts
+
+        self._parallel([todo[b:b + 120] for b in range(0, len(todo), 120)], ask, cancel)
+        fixed += [found[i] for i in sorted(found)]
         if fixed:
             LOG_BUS.publish(f"[dub] misheard words corrected: {', '.join(fixed)}")
         return fixed
@@ -5296,7 +5402,7 @@ class DubEngine:
                         feature="translate_draft", json_mode=True, temperature=0.2,
                         max_tokens=4000, cancel=cancel, system=system,
                         messages=[{"role": "user", "content":
-                                   f"{self._context_block(p)}\n\nScene:\n{body}\n\n"
+                                   f"{self._context_block(p, idx=part)}\n\nScene:\n{body}\n\n"
                                    "Return the JSON now."}])
                     data = extract_json(res.text)
                 except CancelledError:
@@ -6204,12 +6310,36 @@ class DubEngine:
         nouns = km_order.hints(said)
         return out + ([nouns] if nouns else [])
 
-    def _context_block(self, p: DubProject, story: bool = True) -> str:
+    @staticmethod
+    def _plain_story(p: DubProject) -> str:
+        """The story context without how the characters address each other."""
+        return p.story_context.split(ADDRESS_HEAD)[0].rstrip()
+
+    def _story_for(self, p: DubProject, idx) -> str:
+        """The story context for a request about the lines `idx`: of the
+        address words, those of the people who speak there (every request
+        carried a drama's whole list, 48 rows for 33 needed, #120). A row the
+        user wrote or changed in the Context box always stays."""
+        story, head, rows = p.story_context.partition(ADDRESS_HEAD)
+        if not head:
+            return p.story_context
+        here = {p.lines[i].speaker for i in idx}
+        silent = {self._called(p, c) for c in p.characters} - {
+            self._called(p, c) for c in p.characters if c.id in here}
+        kept = [r for r in rows.strip("\n").split("\n")
+                if not (r.startswith("- ") and " → " in r
+                        and r[2:].split(" → ")[0].strip() in silent)]
+        return (story + (head + "\n" + "\n".join(kept) if any(
+            r.strip() for r in kept) else "")).strip()
+
+    def _context_block(self, p: DubProject, story: bool = True, idx=None) -> str:
         """Story, characters and glossary for a prompt; `story=False` gives
-        the glossary only (for a check that must judge words, not who speaks)."""
+        the glossary only (for a check that must judge words, not who speaks).
+        `idx`: the lines it is about (_story_for)."""
         parts = []
         if story and p.story_context:
-            parts.append(f"Story context:\n{p.story_context}")
+            parts.append("Story context:\n" + (p.story_context if idx is None
+                                               else self._story_for(p, idx)))
         chars = "; ".join(
             f"{c.id} = {self._called(p, c)} ({'male' if c.gender == 'M' else 'female'})"
             for c in p.characters) if story else ""
@@ -6280,7 +6410,7 @@ class DubEngine:
         # still being translated in another batch is shown in the original)
         prev = [i for i in range(max(0, idx[0] - 6), idx[0])
                 if drafts[i] or (not p.lines[i].skip and p.lines[i].source.strip())]
-        header = self._context_block(p)
+        header = self._context_block(p, idx=idx)
         if prev and all(drafts[i] for i in prev):
             header += "\n\nPrevious lines (already translated, for context " \
                       "only — do not output them):\n" + "\n".join(
@@ -6315,7 +6445,7 @@ class DubEngine:
                      "guide only)")
                   + ". If a draft is already perfect, return it unchanged.\nRules:\n"
                   + self._rules(p))
-        header = self._context_block(p)
+        header = self._context_block(p, idx=idx)
         prev = [i for i in range(max(0, idx[0] - 4), idx[0]) if done[i]]
         if prev:
             header += "\n\nPrevious lines (final, context only):\n" + "\n".join(
@@ -8146,6 +8276,12 @@ def _clean_line(t: str) -> str:
     return t
 
 
+def _names_of(p: DubProject) -> str:
+    """What the names, the story and the terms were asked for: the
+    transcript, the dub's language and the series."""
+    return _sha1(p.options.target_lang, p.options.series, *(ln.source for ln in p.lines))
+
+
 def _speaker_transcript(p: DubProject, max_chars: int = 14000) -> str:
     rows = [f"{l.speaker}: {l.source}" for l in p.lines if l.source.strip()]
     text = "\n".join(rows)
@@ -9721,6 +9857,84 @@ if __name__ == "__main__":
     expect(mh.lines[0].source == "顶配川崎H2" and mh.lines[0].heard == "领配川崎H2"
            and mh_fixed and not mh_ai.prompts,
            f"remembered correction applied again ({mh.lines[0].source}, {len(mh_ai.prompts)} calls)")
+
+    # #118: the review's (bigger) model looks for misheard words, once more
+    # over what only the small one has found right
+    from types import SimpleNamespace as _NS
+
+    class _QuotaAI:
+        """Answers by the kind of question; the day's quota ends after `most`
+        requests."""
+        def __init__(self, answer, most=99):
+            self.answer, self.most, self.asked = answer, most, []
+
+        def chat(self, **kw):
+            if len(self.asked) >= self.most:
+                raise ProviderError("429 quota exceeded", provider="gemini", status_code=429)
+            self.asked.append((kw["feature"], kw["system"][:20]))
+            return _NS(text=self.answer(kw["system"], kw["messages"][0]["content"]),
+                       provider="gemini", model="gemini-3.6-flash")
+
+    big_cfg = _NS(get_route=lambda _f: _NS(provider="gemini", model="gemini-3.6-flash"),
+                  get=lambda _k, d=None: 1 if _k == "ai.batches_at_once" else d)
+    fr = DubProject(os.path.join(tmp, "fr.mp4"), os.path.join(tmp, "fr"), DubOptions(target_lang="km"))
+    fr.src_lang = "zh"
+    fr.lines = [DubLine(0, 1, "想白跑", speaker="S1"), DubLine(1, 2, "钓鱼去", speaker="S1")]
+    fr.tr_cache["misheard"] = {_sha1(l.source): l.source for l in fr.lines}
+    fr_ai = _QuotaAI(lambda s, u: '{"rows": [{"line": 1, "heard": "白跑", "meant": "白嫖"}]}')
+    fr_eng = DubEngine(ai=fr_ai, config=big_cfg)
+    fr_got = [fr_eng._fix_mishearings(fr, None) for _ in range(2)]
+    expect(fr_got[0] == ["白跑 → 白嫖"] and [a[0] for a in fr_ai.asked] == ["translate_polish"]
+           and fr.lines[0].source == "想白嫖",
+           f"misheard words: the bigger model looks, once ({fr_got}, {fr_ai.asked})")
+
+    # #119: the quota ends during the speaker check: Continue asks only the
+    # parts that are missing, and never the story again
+    def _names_answer(system: str, user: str) -> str:
+        if system.startswith("You prepare"):
+            return '{"summary": "A pond.", "speakers": [], "terms": []}'
+        nums = [int(x) for x in re.findall(r"^(\d+)\. ", user, re.M)]
+        return json.dumps({"scenes": [{"turns": [[str(x), f"S{x % 2 + 1}"] for x in nums]}]})
+
+    def _pond(tag: str) -> DubProject:
+        np_ = DubProject(os.path.join(tmp, f"{tag}.mp4"), os.path.join(tmp, tag),
+                         DubOptions(target_lang="km"))
+        np_.src_lang, np_.speaker_score = "zh", 1.0
+        np_.characters = [Character(id="S1", name="A", gender="M"), Character(id="S2", name="B", gender="M")]
+        np_.lines = [DubLine(6 * k, 6 * k + 1.5, f"第{k}句话", speaker="S1", voice_gender="M", voice_conf=1.0)
+                     for k in range(400)]
+        for sid in STEP_IDS[:STEP_IDS.index("glossary")]:
+            np_.set_step(sid, "done")
+        return np_
+
+    whole_ai, one_go = _QuotaAI(_names_answer), _pond("pond1")
+    DubEngine(ai=whole_ai, config=big_cfg).run_step(one_go, "glossary")
+    cut_ai, stopped_p = _QuotaAI(_names_answer, most=3), _pond("pond2")
+    try:
+        DubEngine(ai=cut_ai, config=big_cfg).run_step(stopped_p, "glossary")
+        paused_there = False
+    except AppError:
+        paused_there = True
+    stopped_p = DubProject.load(stopped_p.path)               # the app was closed meanwhile
+    rest_ai = _QuotaAI(_names_answer)
+    DubEngine(ai=rest_ai, config=big_cfg).run_step(stopped_p, "glossary")
+    expect(paused_there and len(whole_ai.asked) >= 4 and len(rest_ai.asked) == len(whole_ai.asked) - 3
+           and not any(s.startswith("You prepare") for _f, s in rest_ai.asked)
+           and [l.speaker for l in stopped_p.lines] == [l.speaker for l in one_go.lines]
+           and {l.speaker for l in one_go.lines} == {"S1", "S2"} and not stopped_p.names_part
+           and not stopped_p.tr_cache["speakers"],
+           f"names & glossary goes on where the quota ended ({len(whole_ai.asked)} requests in one go, "
+           f"3 + {len(rest_ai.asked)} with a stop)")
+
+    # #120: a request carries the address words of the people who speak in it
+    ad = _pond("pond3")
+    ad.lines[5].speaker = "S2"
+    ad.story_context = f"A pond.\n{ADDRESS_HEAD}\n- A → B: I = x, you = y\n- B → A: I = y, you = x\nTyped by hand."
+    ad_rows = [[r[2] for r in fr_eng._context_block(ad, idx=ix).splitlines() if r.startswith("- ")]
+               for ix in (range(5), range(10), range(5, 6), None)]
+    expect(ad_rows == [["A"], ["A", "B"], ["B"], ["A", "B"]]
+           and "Typed by hand." in fr_eng._context_block(ad, idx=range(5)),
+           f"address words only of those who speak in the lines ({ad_rows})")
 
     # CAM++ features: Kaldi-style 80-bin log-mel, 10 ms frames, mean removed
     from app.engines import speaker_embed as _se
