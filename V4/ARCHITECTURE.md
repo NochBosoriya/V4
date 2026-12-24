@@ -1080,6 +1080,8 @@ of `/en/video/BV…` yt-dlp took the web page for the video). `scan_url` refuses
 a link that only offers a web page (`_is_web_page`). `_why_failed()`: plain
 words (en, km) for a web page, a browser login that cannot be read, Hongguo;
 else yt-dlp's own.
+Quality = the picture's shorter side (`_quality_spec`, `_heights_of`): an
+upright 1080x1920 is 1080p. Measured by its height, "1080p" took 480x852.
 **yt-dlp ages:** sites change and old versions stop working. Since late Nov
 2026 Bilibili's servers refuse a request for a whole file (403); only ≥
 2026.12.12 asks in parts. When one site fails, look at yt-dlp's issues and

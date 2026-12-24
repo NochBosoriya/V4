@@ -262,12 +262,17 @@ _NO_IMAGES = "[ext!=jpg][ext!=jpeg][ext!=png][ext!=webp][ext!=gif]"
 
 
 def _quality_spec(cap: int | None) -> str:
-    """yt-dlp format selector: the best video up to `cap` pixels high; when
-    the site has nothing that small, the smallest it has (closest to cap)."""
+    """yt-dlp format selector: the best video up to `cap` pixels on its
+    shorter side; when the site has nothing that small, the smallest it has
+    (closest to cap). An upright 1080x1920 is 1080p too: measured by its
+    height, "1080p" took the 480x852 one and "720p" the 360x640 one (two
+    dramas of 5 hours came that small)."""
     n = _NO_IMAGES
     if cap is None:
         return f"bv*{n}+ba/b{n}"
-    return f"bv*[height<={cap}]{n}+ba/b[height<={cap}]{n}/wv*{n}+ba/w{n}"
+    up = f"[aspect_ratio<1][width<={cap}]"
+    return (f"bv*{up}{n}+ba/b{up}{n}/bv*[height<={cap}]{n}+ba/b[height<={cap}]{n}"
+            f"/wv*{n}+ba/w{n}")
 
 
 # quality choice -> yt-dlp format selector
@@ -547,7 +552,8 @@ class ScanResult:
     truncated: bool = False    # the playlist has more than MAX_SCAN_ENTRIES
     extractor: str = ""
     warning: str = ""          # "drm": the site locks this video; "preview": a short preview only
-    # one video: the heights it has and the size per QUALITIES key
+    # one video: the picture sizes it has (1080 = 1080p, see _heights_of) and
+    # the file size per QUALITIES key
     heights: list[int] = field(default_factory=list)
     sizes: dict[str, int] = field(default_factory=dict)
 
@@ -1026,9 +1032,14 @@ _IMAGE_EXTS = ("jpg", "jpeg", "png", "webp", "gif")
 
 
 def _heights_of(info: dict) -> list[int]:
-    return sorted({int(f["height"]) for f in info.get("formats") or []
-                   if f.get("height") and f.get("vcodec") != "none"
-                   and str(f.get("ext") or "") not in _IMAGE_EXTS})
+    """The picture sizes a video comes in, as people name them: 1080 for
+    1920x1080 and for an upright 1080x1920 (YouTube's is 1078 wide)."""
+    sides = {min(int(f["height"]), int(f.get("width") or f["height"]))
+             for f in info.get("formats") or []
+             if f.get("height") and f.get("vcodec") != "none"
+             and str(f.get("ext") or "") not in _IMAGE_EXTS}
+    return sorted({next((s for s in (360, 480, 720, 1080, 1440, 2160)
+                         if abs(s - side) <= s // 100), side) for side in sides})
 
 
 def _format_bytes(f: dict, duration: float) -> float:
@@ -2171,6 +2182,27 @@ if __name__ == "__main__":
             assert got and got[-1]["format_id"] == want, (key, got)
         sizes = _sizes_by_quality(y, {"formats": fake, "duration": 10})
         assert sizes["480"] == 1000 and sizes["best"] == 2000, sizes
+        # "1080p" is the shorter side: an upright video is measured by its width
+        sound = {"format_id": "a", "ext": "m4a", "url": "a", "vcodec": "none", "acodec": "mp4a"}
+
+        def shapes(*wh):
+            return [sound] + [{"format_id": f"{w}x{h}", "ext": "mp4", "url": f"{w}", "width": w,
+                               "height": h, "aspect_ratio": round(w / h, 2), "vcodec": "avc1",
+                               "acodec": "none"} for w, h in wh]
+        for fs, wants, named in (
+                (shapes((144, 256), (360, 640), (480, 852), (718, 1280), (1078, 1920)),
+                 {"best": "1078x1920", "1080": "1078x1920", "720": "718x1280", "480": "480x852",
+                  "360": "360x640"}, [144, 360, 480, 720, 1080]),
+                (shapes((640, 360), (1280, 720), (1920, 1080)),
+                 {"best": "1920x1080", "1080": "1920x1080", "720": "1280x720", "480": "640x360",
+                  "360": "640x360"}, [360, 720, 1080]),
+                (shapes((720, 1280), (1080, 1920)),          # nothing as small as 480p / 360p
+                 {"480": "720x1280", "360": "720x1280"}, [720, 1080]),
+                (shapes((720, 720), (1080, 1080)), {"720": "720x720", "1080": "1080x1080"}, [720, 1080])):
+            for key, want in wants.items():
+                got = y._select_formats(fs, y.build_format_selector(QUALITIES[key]))
+                assert got and got[-1]["requested_formats"][0]["format_id"] == want, (key, want, got)
+            assert _heights_of({"formats": fs}) == named, _heights_of({"formats": fs})
 
     # a moved cookies.txt: no cookie option, and one warning (not one per call)
     seen = []
