@@ -782,7 +782,10 @@ it has `_ROW_KEEP` (12 s) of subtitles more than the old one, and only where
 the main row has no text (a second language below it is no change). Shorter
 stretches (under some 20 s) keep the recogniser's words. Parts the strip did
 not cover (`_missed_parts`) are read again, and `_both` joins the two
-readings: at one place the taller one, the other was cut by its strip.
+readings: at one place the taller one, the other was cut by its strip. Of
+each reading only the lines really looked at in that frame (`_seen`): a frame
+with an unchanged strip repeats the last whole one's, and a subtitle outside
+it stayed up to 1.4 s after it was gone (#127).
 `SubEvent.part` = the number of such a stretch (0 = the usual row);
 `_unsaid_parts` leaves out one whose text is not what is said there, or that
 has less than half of it (a phone's chat, a page): 0.45 both ways. A video

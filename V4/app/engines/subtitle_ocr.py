@@ -541,8 +541,10 @@ def read_subtitles(video: str, progress: ProgressFn | None = None,
         if again:
             log.info("on-screen subtitles at another height: %s read again",
                      ", ".join(f"{a:.0f}-{a + n:.0f} s" for a, n, _s in again))
-            fresh = {round(t * fps): lines for got in side_by_side(again) for t, lines in got}
-            found = [(t, _both(lines, fresh.get(round(t * fps), []))) for t, lines in found]
+            fresh = {round(t * fps): _seen(t, lines, new, fps)
+                     for (_a, _n, new), got in zip(again, side_by_side(again)) for t, lines in got}
+            found = [(t, _both(_seen(t, lines, strip, fps), fresh[round(t * fps)])
+                      if round(t * fps) in fresh else lines) for t, lines in found]
             rows = _rows_over_time(found, fps)
     # the first part with the same row stands for each part
     first = [next(j for j, (_t, q) in enumerate(rows) if q == r) for _t, r in rows]
@@ -596,6 +598,17 @@ def _on_row(ln: tuple, row: tuple[float, float]) -> bool:
     of two counts too)."""
     cy, rh = row
     return cy - 1.6 * rh <= ln[0] <= cy + 0.7 * rh and 0.6 * rh <= ln[1] <= 1.6 * rh
+
+
+def _seen(t: float, lines: list[tuple], strip: tuple[int, int], fps: float) -> list[tuple]:
+    """Of a frame's lines (from _scan with this strip) those really looked at
+    in it. A frame whose strip did not change repeats the lines of the one
+    before, also those outside the strip, seen up to 2 s ago in the last frame
+    read as a whole: with them a subtitle at another height stayed up to 1.3 s
+    after it was gone (8-12 of 79 in a test video, #127)."""
+    if _survey(t, fps):
+        return lines
+    return [ln for ln in lines if strip[0] <= ln[0] <= strip[1]]
 
 
 def _both(a: list[tuple], b: list[tuple]) -> list[tuple]:
